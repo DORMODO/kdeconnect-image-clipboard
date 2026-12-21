@@ -1,0 +1,4 @@
+*.patch -text whitespace=-blank-at-eol,-space-before-tab
+*.sh text eol=lf
+*.py text eol=lf
+LICENSES/*.txt -whitespace
