@@ -1,0 +1,35 @@
+# Checkouts, local build products and signing material
+/android/kdeconnect-android/
+/android/.prepare.*/
+/kde-desktop/.native-*/
+/build/
+/output/
+/dist/
+**/.gradle/
+**/local.properties
+**/keystore.properties
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+*.apk
+*.aab
+*.apks
+*.idsig
+*.zip
+*.log
+*.mkv
+*.webm
+*.mov
+*.mp4
+.env*
+__pycache__/
+.idea/
+.vscode/
+
+/android/beta-source/
+/android/.bridge.*/
+
+# Only the reviewed demo may be tracked.
+!docs/demo.mp4
