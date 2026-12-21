@@ -1,0 +1,511 @@
+diff --git a/src/preferences/device.js b/src/preferences/device.js
+--- a/src/preferences/device.js
++++ b/src/preferences/device.js
+@@ -449,6 +449,9 @@
+         settings = this.pluginSettings('clipboard');
+         this.actions.add_action(settings.create_action('send-content'));
+         this.actions.add_action(settings.create_action('receive-content'));
++        this.actions.add_action(settings.create_action('send-images'));
++        this.clipboard_sync.get_menu_model().append(
++            _('Send PNG Images'), 'settings.send-images');
+ 
+         settings = this.pluginSettings('contacts');
+         this.actions.add_action(settings.create_action('contacts-source'));
+diff --git a/src/service/components/clipboard.js b/src/service/components/clipboard.js
+--- a/src/service/components/clipboard.js
++++ b/src/service/components/clipboard.js
+@@ -12,12 +12,50 @@
+ const DBUS_NAME = 'org.gnome.Shell.Extensions.GSConnect.Clipboard';
+ const DBUS_PATH = '/org/gnome/Shell/Extensions/GSConnect/Clipboard';
+ 
++// Screen out unsupported PNGs before upload. The receiver checks CRCs and pixels.
++function isPng(bytes) {
++    if (bytes.get_size() < 57 || bytes.get_size() > 8 * 1024 * 1024)
++        return false;
++
++    const data = bytes.get_data();
++    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
++    const width = view.getUint32(16);
++    const height = view.getUint32(20);
++
++    if (view.getUint32(0) !== 0x89504e47 || view.getUint32(4) !== 0x0d0a1a0a ||
++        view.getUint32(8) !== 13 || view.getUint32(12) !== 0x49484452 ||
++        width === 0 || width > 4096 || height === 0 || height > 4096 ||
++        width * height > 8388608 || data[26] || data[27] || data[28])
++        return false;
++
++    let hasData = false;
++    let offset = 33;
++    for (let n = 1; n < 8192 && offset + 12 <= data.length; n++) {
++        const size = view.getUint32(offset);
++        const type = String.fromCharCode(...data.subarray(offset + 4, offset + 8));
++        offset += size + 12;
++        if (type === 'acTL' || type === 'fcTL' || type === 'fdAT')
++            return false;
++        if (type === 'IDAT')
++            hasData = true;
++        if (type === 'IEND')
++            return hasData && size === 0 && offset === data.length;
++    }
++    return false;
++}
++
+ 
+ /**
+  * The service class for this component
+  */
+ const Clipboard = GObject.registerClass({
+     GTypeName: 'GSConnectClipboard',
++    Signals: {
++        'owner-change': {},
++        'png-offered': {},
++        'text-fallback': {param_types: [GObject.TYPE_STRING]},
++        'png': {param_types: [GLib.Bytes.$gtype]},
++    },
+     Properties: {
+         'text': GObject.ParamSpec.string(
+             'text',
+@@ -93,7 +131,10 @@
+                 this._cancellable);
+ 
+             this._ownerChangeId = this._clipboard.connect('g-signal',
+-                this._onOwnerChange.bind(this));
++                (proxy, sender, signal) => {
++                    if (signal === 'OwnerChange')
++                        this._onOwnerChange(proxy);
++                });
+ 
+             this._onOwnerChange();
+             if (!globalThis.HAVE_GNOME) {
+@@ -132,21 +173,30 @@
+         this._onOwnerChange();
+     }
+ 
+-    async _onOwnerChange() {
++    // Recheck each choice after all replies. A peer can opt out while another is waiting.
++    requestFormat(ready, choose) {
++        this._requests.push({ready, choose});
++    }
++
++    async _onOwnerChange(source = null) {
++        const owner = this._owner = {};
++        this.emit('owner-change');
++
+         try {
+             if (this._clipboard instanceof Gtk.Clipboard)
+                 await this._gtkUpdateText();
+ 
+             else if (this._clipboard instanceof Gio.DBusProxy)
+-                await this._proxyUpdateText();
++                await this._proxyUpdate(owner, source === this._clipboard);
+         } catch (e) {
+-            if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
++            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                 debug(e);
+         }
+     }
+ 
+     _applyUpdate(text) {
+-        if (typeof text !== 'string' || this.text === text)
++        // Even consecutive non-text selections must clear per-device text fallbacks.
++        if (text !== null && (typeof text !== 'string' || this.text === text))
+             return;
+ 
+         this._text = text;
+@@ -156,24 +206,74 @@
+     /*
+      * Proxy Clipboard
+      */
+-    async _proxyUpdateText() {
+-        let reply = await this._clipboard.call('GetMimetypes', null,
++    async _proxyUpdate(owner, fresh) {
++        const reply = await this._clipboard.call('GetMimetypes', null,
+             Gio.DBusCallFlags.NO_AUTO_START, -1, this._cancellable);
++        if (owner !== this._owner)
++            return;
++
+         const mimetypes = reply.deepUnpack()[0];
+ 
+         // Special case for a cleared clipboard
+         if (mimetypes.length === 0)
+             return this._applyUpdate('');
+ 
+-        // Special case to ignore copied files
+-        if (mimetypes.includes('text/uri-list'))
+-            return;
+-
+-        reply = await this._clipboard.call('GetText', null,
++        // Do not read password-manager selections or file thumbnails.
++        if (mimetypes.some(type => /^(application\/)?x-kde-passwordmanagerhint$/i.test(type)))
++            return this._applyUpdate(null);
++
++        if (mimetypes.includes('text/uri-list') ||
++            mimetypes.includes('x-special/gnome-copied-files') ||
++            mimetypes.includes('application/x-kde-cutselection'))
++            return this._applyUpdate(null);
++
++        if (!mimetypes.includes('image/png'))
++            return this._readText(owner);
++
++        const hasText = mimetypes.some(type => type.startsWith('text/plain') ||
++            type === 'STRING' || type === 'UTF8_STRING');
++        // Never fetch an image from the initial selection or a portal reconnect.
++        if (!fresh || !globalThis.HAVE_GNOME)
++            return hasText ? this._readText(owner) : this._applyUpdate(null);
++
++        const requests = this._requests = [];
++        this.emit('png-offered');
++        this._requests = null;
++        await Promise.all(requests.map(request => request.ready));
++        if (owner !== this._owner)
++            return;
++
++        const choices = requests.map(request => request.choose());
++        if (!choices.includes('image/png'))
++            return hasText ? this._readText(owner) : this._applyUpdate(null);
++
++        this._applyUpdate(null);
++        const reads = [this._readPng(owner)];
++        if (hasText && choices.includes('text/plain'))
++            reads.push(this._readText(owner, true));
++        await Promise.all(reads);
++    }
++
++    async _readPng(owner) {
++        const reply = await this._clipboard.call('GetValue',
++            new GLib.Variant('(s)', ['image/png']),
++            Gio.DBusCallFlags.NO_AUTO_START, 10000, this._cancellable);
++        const bytes = reply.get_child_value(0).get_data_as_bytes();
++        if (owner === this._owner && isPng(bytes))
++            this.emit('png', bytes);
++    }
++
++    async _readText(owner, fallback = false) {
++        const reply = await this._clipboard.call('GetText', null,
+             Gio.DBusCallFlags.NO_AUTO_START, -1, this._cancellable);
+-        const text = reply.deepUnpack()[0];
+-
+-        this._applyUpdate(text);
++        if (owner !== this._owner)
++            return;
++
++        const [text] = reply.deepUnpack();
++        if (fallback)
++            this.emit('text-fallback', text);
++        else
++            this._applyUpdate(text);
+     }
+ 
+     /*
+diff --git a/src/service/plugins/clipboard.js b/src/service/plugins/clipboard.js
+--- a/src/service/plugins/clipboard.js
++++ b/src/service/plugins/clipboard.js
+@@ -2,11 +2,14 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++import Gio from 'gi://Gio';
++import GLib from 'gi://GLib';
+ import GObject from 'gi://GObject';
+ 
+ import * as Components from '../components/index.js';
+ import Plugin from '../plugin.js';
+ 
++const IMAGE = 'kdeconnect.clipboard.image';
+ 
+ export const Metadata = {
+     label: _('Clipboard'),
+@@ -15,10 +18,12 @@
+     incomingCapabilities: [
+         'kdeconnect.clipboard',
+         'kdeconnect.clipboard.connect',
++        IMAGE,
+     ],
+     outgoingCapabilities: [
+         'kdeconnect.clipboard',
+         'kdeconnect.clipboard.connect',
++        IMAGE,
+     ],
+     actions: {
+         clipboardPush: {
+@@ -59,6 +64,22 @@
+             'notify::text',
+             this._onLocalClipboardChanged.bind(this)
+         );
++        this._imagePeer = null;
++        this._refusedPeer = null;
++        this._ownerId = this._clipboard.connect('owner-change', () => {
++            this._cancelImage();
++            // Capture before the asynchronous MIME lookup, even for a live LAN swap.
++            if (this.device.connected && this.device.paired && this.settings.get_boolean('send-content'))
++                this._offer = {channel: this.device.channel};
++        });
++        this._offerId = this._clipboard.connect('png-offered', this._onPngOffered.bind(this));
++        this._fallbackId = this._clipboard.connect('text-fallback', (clipboard, text) => {
++            if (this._offer && this._offer.channel === this.device.channel &&
++                this._offer.format === 'text/plain' && this.device.connected && this.device.paired)
++                this._setLocalBuffer(text);
++        });
++        this._pngId = this._clipboard.connect('png', this._sendImage.bind(this));
++        this._settingsId = this.settings.connect('changed', () => this._cancelImage());
+ 
+         // Buffer content to allow selective sync
+         this._localBuffer = this._clipboard.text;
+@@ -68,6 +89,11 @@
+ 
+     connected() {
+         super.connected();
++        this._imagePeer = null;
++        this._refusedPeer = null;
++        this._cancelImage();
++        if (this._supportsImages())
++            this.device.sendPacket({type: IMAGE, body: {request: true}});
+ 
+         // TODO: if we're not auto-syncing local->remote, but we are doing the
+         //       reverse, it's possible older remote content will end up
+@@ -75,7 +101,7 @@
+         if (!this.settings.get_boolean('send-content'))
+             return;
+ 
+-        if (this._localBuffer === null && this._localTimestamp === 0)
++        if (this._localBuffer === null)
+             return;
+ 
+         this.device.sendPacket({
+@@ -87,7 +113,125 @@
+         });
+     }
+ 
++    disconnected() {
++        this._imagePeer = null;
++        this._refusedPeer = null;
++        this._cancelImage();
++        super.disconnected();
++    }
++
++    _supportsImages() {
++        return this.device.connected && this.device.paired &&
++            this.device.settings.get_strv('incoming-capabilities').includes(IMAGE);
++    }
++
++    _wantsImages() {
++        return this._supportsImages() && this.settings.get_boolean('send-content') &&
++            this.settings.get_boolean('send-images');
++    }
++
++    _canSendImage() {
++        return this._imagePeer !== null && this.device.channel === this._imagePeer &&
++            this._wantsImages();
++    }
++
++    _onPngOffered(clipboard) {
++        const offer = this._offer;
++        if (!offer || offer.channel !== this.device.channel)
++            return;
++
++        const ask = this._wantsImages() && !this._canSendImage() && offer.channel !== this._refusedPeer;
++        clipboard.requestFormat(ask ? this._confirmChannel() : null, () => {
++            if (this._offer !== offer || this.device.channel !== offer.channel)
++                return null;
++
++            offer.format = this._canSendImage() ? 'image/png' : 'text/plain';
++            return offer.format;
++        });
++    }
++
++    _confirmChannel() {
++        return new Promise(resolve => {
++            let timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
++                timer = 0;
++                this._finishConsent();
++                console.warn('Clipboard PNG: no reply from the receiver');
++                return GLib.SOURCE_REMOVE;
++            });
++            this._finishConsent = () => {
++                if (timer)
++                    GLib.Source.remove(timer);
++                this._finishConsent = null;
++                resolve();
++            };
++            this.device.sendPacket({type: IMAGE, body: {request: true}});
++        });
++    }
++
++    _cancelImage() {
++        this._finishConsent?.();
++        this._offer = null;
++        this._imageTransfer?.cancel();
++        this._imageTransfer = null;
++    }
++
++    async _sendImage(clipboard, bytes) {
++        if (this._offer?.format !== 'image/png' || this._offer.channel !== this.device.channel ||
++            !this._canSendImage())
++            return;
++
++        this._offer = null;
++        const transfer = this.device.createTransfer();
++        this._imageTransfer = transfer;
++        let timeout = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 30, () => {
++            timeout = 0;
++            transfer.cancel();
++            return GLib.SOURCE_REMOVE;
++        });
++
++        try {
++            const stream = Gio.MemoryInputStream.new_from_bytes(bytes);
++            transfer.addStream({type: IMAGE, body: {mimeType: 'image/png'}},
++                stream, bytes.get_size());
++            await transfer.start();
++        } catch (e) {
++            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
++                console.warn('Clipboard PNG: upload failed');
++                debug(e);
++            }
++        } finally {
++            if (timeout)
++                GLib.Source.remove(timeout);
++            if (this._imageTransfer === transfer)
++                this._imageTransfer = null;
++        }
++    }
++
+     handlePacket(packet) {
++        if (packet.type === IMAGE) {
++            // Capabilities are app-wide. Opt-in is per paired channel.
++            const control = packet.body && Object.keys(packet.body).length === 1 &&
++                !('payloadSize' in packet) && !('payloadTransferInfo' in packet);
++            if (control && packet.body.request === true)
++                return;
++            if (control && packet.body.enabled === true && this._supportsImages()) {
++                this._imagePeer = this.device.channel;
++                this._refusedPeer = null;
++                this._finishConsent?.();
++            } else {
++                this._imagePeer = null;
++                if (control && packet.body.enabled === false) {
++                    this._refusedPeer = this.device.channel;
++                    if (this._finishConsent) {
++                        this._finishConsent();
++                        return;
++                    }
++                }
++                this._cancelImage();
++            }
++            return;
++        }
++
+         if (!packet.body.hasOwnProperty('content'))
+             return;
+ 
+@@ -116,7 +260,11 @@
+      * Store the local clipboard content and forward it if enabled
+      */
+     _onLocalClipboardChanged(clipboard, pspec) {
+-        this._localBuffer = clipboard.text;
++        this._setLocalBuffer(clipboard.text);
++    }
++
++    _setLocalBuffer(text) {
++        this._localBuffer = text;
+         this._localTimestamp = Date.now();
+ 
+         if (this.settings.get_boolean('send-content'))
+@@ -170,7 +318,13 @@
+     }
+ 
+     destroy() {
++        this._cancelImage();
++        this.settings.disconnect(this._settingsId);
+         if (this._clipboard && this._textChangedId) {
++            this._clipboard.disconnect(this._ownerId);
++            this._clipboard.disconnect(this._offerId);
++            this._clipboard.disconnect(this._pngId);
++            this._clipboard.disconnect(this._fallbackId);
+             this._clipboard.disconnect(this._textChangedId);
+             this._clipboard = Components.release('clipboard');
+         }
+diff --git a/src/shell/clipboard.js b/src/shell/clipboard.js
+--- a/src/shell/clipboard.js
++++ b/src/shell/clipboard.js
+@@ -75,6 +75,7 @@
+     _init(params = {}) {
+         super._init();
+ 
++        this._serviceOwner = params.serviceOwner;
+         this._transferring = false;
+ 
+         // Watch global selection
+@@ -224,28 +225,39 @@
+      * @returns {Promise<void>}
+      */
+     GetValueAsync(params, invocation) {
+-        const mimetype = params.mimetype;
++        if (!this._serviceOwner || invocation.get_sender() !== this._serviceOwner) {
++            invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied',
++                'Only the active GSConnect service can read clipboard bytes');
++            return;
++        }
++
++        const [mimetype] = params;
++        // One extra byte distinguishes too-large selections from complete PNGs.
++        const limit = mimetype === 'image/png' ? 8 * 1024 * 1024 + 1 : -1;
+         return new Promise((resolve, reject) => {
+             const stream = Gio.MemoryOutputStream.new_resizable();
+ 
+             this._selection.transfer_async(
+                 Meta.SelectionType.SELECTION_CLIPBOARD,
+-                mimetype, -1,
++                mimetype, limit,
+                 stream, null,
+                 (selection, res) => {
+                     try {
+                         selection.transfer_finish(res);
+-
+-                        const bytes = stream.steal_as_bytes();
+-
+-                        resolve(bytes.get_data());
++                        // A size-limited Mutter transfer leaves the target open.
++                        stream.close(null);
++                        resolve(stream.steal_as_bytes());
+                     } catch (e) {
+                         reject(e);
+                     }
+                 }
+             );
+         })
+-        .then((value) => invocation.return_value(new GLib.Variant('(ay)', [value])));
++        .then(bytes => invocation.return_value(GLib.Variant.new_tuple([
++            GLib.Variant.new_from_bytes(GLib.VariantType.new('ay'), bytes, true),
++        ])))
++        .catch(() => invocation.return_dbus_error(
++            'org.freedesktop.DBus.Error.Failed', 'Clipboard transfer failed'));
+     }
+ 
+     /**
+@@ -301,9 +313,9 @@
+         Gio.BusType.SESSION,
+         'org.gnome.Shell.Extensions.GSConnect',
+         Gio.BusNameWatcherFlags.NONE,
+-        () => {
++        (connection, name, serviceOwner) => {
+             if (_portal === null)
+-                _portal = new Clipboard();
++                _portal = new Clipboard({serviceOwner});
+         },
+         () => {
+             if (_portal !== null) {
+diff --git a/data/org.gnome.Shell.Extensions.GSConnect.gschema.xml b/data/org.gnome.Shell.Extensions.GSConnect.gschema.xml
+--- a/data/org.gnome.Shell.Extensions.GSConnect.gschema.xml
++++ b/data/org.gnome.Shell.Extensions.GSConnect.gschema.xml
+@@ -115,6 +115,10 @@
+     </key>
+     <key name="send-content" type="b">
+       <default>false</default>
++    </key>
++    <key name="send-images" type="b">
++      <default>false</default>
++      <summary>Include newly copied PNG images when sending clipboard content</summary>
+     </key>
+   </schema>
+   <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.Contacts">
