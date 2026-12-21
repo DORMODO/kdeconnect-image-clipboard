@@ -1,0 +1,296 @@
+diff --git a/build.gradle.kts b/build.gradle.kts
+index 7b1fc906dbe0cd002dc1d550dc21c234c64b8908..332661b4d43fafa1be19bad76e6342214f26acba 100644
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -39,11 +39,11 @@ android {
+     namespace = "org.kde.kdeconnect_tp"
+     compileSdk = 37
+     defaultConfig {
+-        applicationId = "org.kde.kdeconnect_tp"
++        applicationId = "io.github.dormodo.clipboardbridge"
+         minSdk = 23 // https://apilevels.com/
+         targetSdk = 37
+-        versionCode = 13706
+-        versionName = "1.37.6"
++        versionCode = 2
++        versionName = "1.37.6-image.1"
+         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+     }
+     buildFeatures {
+@@ -73,14 +73,6 @@ android {
+             merges += listOf("META-INF/DEPENDENCIES", "META-INF/LICENSE", "META-INF/LICENSE.md", "META-INF/NOTICE")
+         }
+     }
+-    signingConfigs {
+-        getByName("debug") {
+-            storeFile = file("debug.keystore")
+-            storePassword = "android"
+-            keyAlias = "androiddebugkey"
+-            keyPassword = "android"
+-        }
+-    }
+     buildTypes {
+         getByName("debug") {
+             isMinifyEnabled = false
+diff --git a/src/main/AndroidManifest.xml b/src/main/AndroidManifest.xml
+index 08fdc1106596922e3af1ca1d000b569b692eea76..cd19addfbbb003ab6e2c8c417315350d520b08e4 100644
+--- a/src/main/AndroidManifest.xml
++++ b/src/main/AndroidManifest.xml
+@@ -73,9 +73,9 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+     <uses-permission android:name="android.permission.CAMERA" />
+ 
+     <application
+-        android:icon="@mipmap/ic_launcher"
+-        android:roundIcon="@mipmap/ic_launcher_round"
+-        android:label="@string/kde_connect"
++        android:icon="@mipmap/plus_launcher"
++        android:roundIcon="@mipmap/plus_launcher"
++        android:label="@string/bridge_name"
+         android:banner="@mipmap/ic_launcher_banner"
+         android:supportsRtl="true"
+         android:allowBackup="false"
+@@ -163,7 +163,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+         </activity>
+         <activity
+             android:name="org.kde.kdeconnect.plugins.share.SendFileActivity"
+-            android:label="@string/kde_connect"
++            android:label="@string/bridge_name"
+             android:exported="true"
+             android:parentActivityName="org.kde.kdeconnect.ui.MainActivity">
+             <meta-data
+@@ -469,7 +469,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+         </service>
+ 
+         <service android:name="org.kde.kdeconnect.plugins.runcommand.RunCommandControlsProviderService"
+-            android:label="@string/kde_connect"
++            android:label="@string/bridge_name"
+             android:exported="true"
+             android:permission="android.permission.BIND_CONTROLS">
+             <intent-filter>
+diff --git a/src/main/java/org/kde/kdeconnect/BackgroundService.kt b/src/main/java/org/kde/kdeconnect/BackgroundService.kt
+index 56a197a44e1631904ea8f7a8dd412eb034ea5df4..7acec5340af8d0cd36f6c6399dba9a9db129200b 100644
+--- a/src/main/java/org/kde/kdeconnect/BackgroundService.kt
++++ b/src/main/java/org/kde/kdeconnect/BackgroundService.kt
+@@ -201,7 +201,7 @@ class BackgroundService : Service() {
+ 
+         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+             // Pre-oreo, the notification will have an empty title line without this
+-            notification.setContentTitle(getString(R.string.kde_connect))
++            notification.setContentTitle(getString(R.string.bridge_name))
+         }
+ 
+         if (connectedDevices.isEmpty()) {
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/mpris/MprisPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/mpris/MprisPlugin.kt
+index 3a1ddf723b9a27a18f859dc2a073079d2a2c0af9..f85fe3f58e7679cfad95e795cfe8ea4a5b08a79a 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/mpris/MprisPlugin.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/mpris/MprisPlugin.kt
+@@ -407,7 +407,7 @@ class MprisPlugin : Plugin() {
+                     Handler(Looper.getMainLooper()).post {
+                         val notificationManager = context.getSystemService<NotificationManager>()!!
+                         val builder = NotificationCompat.Builder(context, NotificationHelper.Channels.CONTINUEWATCHING)
+-                            .setContentTitle(context.resources.getString(R.string.kde_connect))
++                            .setContentTitle(context.resources.getString(R.string.bridge_name))
+                             .setSmallIcon(R.drawable.ic_play_white)
+                             .setTimeoutAfter(3000)
+                             .setContentIntent(pendingIntent)
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/notifications/NotificationsPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/notifications/NotificationsPlugin.kt
+index 84162b6d48be17beb68a72f12cd42da3f304a26e..314fd47cccf1affc6076c1e4fba5c660db984675 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/notifications/NotificationsPlugin.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/notifications/NotificationsPlugin.kt
+@@ -212,7 +212,7 @@ class NotificationsPlugin : Plugin(), NotificationReceiver.NotificationListener
+             }
+         }
+ 
+-        if ("org.kde.kdeconnect_tp" == packageName || "org.kde.kdeconnect_tp.debug" == packageName) {
++        if (context.packageName == packageName || "org.kde.kdeconnect_tp" == packageName || "org.kde.kdeconnect_tp.debug" == packageName) {
+             // Don't send our own notifications
+             return
+         }
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/runcommand/RunCommandWidgetProvider.kt b/src/main/java/org/kde/kdeconnect/plugins/runcommand/RunCommandWidgetProvider.kt
+index 65fffbb5decc7d52e99c83ab5ce87f3c652833f9..a5c7c30dae50d6c7afd7cb7bd586b55141146ec6 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/runcommand/RunCommandWidgetProvider.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/runcommand/RunCommandWidgetProvider.kt
+@@ -127,7 +127,7 @@ internal fun updateAppWidget(
+         // 1. there is no preference string for this widget id
+         // 2. the string id does not match any devices in KdeConnect.getInstance()
+         // In both cases, we want the user to assign a device to this widget
+-        views.setTextViewText(R.id.widget_title_text, context.getString(R.string.kde_connect))
++        views.setTextViewText(R.id.widget_title_text, context.getString(R.string.bridge_name))
+         views.setTextViewText(R.id.widget_error_text, context.getString(R.string.runcommand_widget_no_device))
+     } else {
+         views.setTextViewText(R.id.widget_title_text, device.name)
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/share/CompositeReceiveFileJob.kt b/src/main/java/org/kde/kdeconnect/plugins/share/CompositeReceiveFileJob.kt
+index 52421a5a7a8b81c1c700c538b44dac6d3c569ce1..95d9c1d70bdf7ae434adbc9cba3fcee264904f02 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/share/CompositeReceiveFileJob.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/share/CompositeReceiveFileJob.kt
+@@ -372,7 +372,7 @@ class CompositeReceiveFileJob(device: Device, onFinished: (ShareJob) -> Unit)
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+             // Nougat and later require "content://" uris instead of "file://" uris
+             val file = File(fileDocument.uri.path ?: "")
+-            val contentUri = FileProvider.getUriForFile(device.context, "org.kde.kdeconnect_tp.fileprovider", file)
++            val contentUri = FileProvider.getUriForFile(device.context, "${device.context.packageName}.fileprovider", file)
+             intent.setDataAndType(contentUri, mimeType)
+             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+         } else {
+diff --git a/src/main/java/org/kde/kdeconnect/ui/about/ApplicationAboutData.kt b/src/main/java/org/kde/kdeconnect/ui/about/ApplicationAboutData.kt
+index bcb4cd9b309021940f9cc29427f25bb8dfe7b4f2..a2cceb4eb2da5493d2da2e7b7155db0e8aecc7a7 100644
+--- a/src/main/java/org/kde/kdeconnect/ui/about/ApplicationAboutData.kt
++++ b/src/main/java/org/kde/kdeconnect/ui/about/ApplicationAboutData.kt
+@@ -13,12 +13,10 @@ import org.kde.kdeconnect_tp.R
+ * Add authors and credits here
+  */
+ val applicationAboutData = AboutData(
+-        name = R.string.kde_connect,
++        name = R.string.bridge_about,
+         icon = R.drawable.icon,
+         versionName = BuildConfig.VERSION_NAME,
+-        bugURL = "https://bugs.kde.org/enter_bug.cgi?product=kdeconnect&amp;component=android-application",
+         websiteURL = "https://kdeconnect.kde.org/",
+-        sourceCodeURL = "https://invent.kde.org/network/kdeconnect-android/",
+         donateURL = "https://kde.org/community/donations/?app=kdeconnect-android&source=in-app",
+         authorsFooterText = R.string.everyone_else,
+         authors = listOf(
+diff --git a/src/main/java/org/kde/kdeconnect/ui/compose/KdeTopAppBar.kt b/src/main/java/org/kde/kdeconnect/ui/compose/KdeTopAppBar.kt
+index 4d3c0575da75d192a99a0b46f71af71e7c75ec38..6c7e9a65e5d1821a6f00a44fc159f8e8626a14a7 100644
+--- a/src/main/java/org/kde/kdeconnect/ui/compose/KdeTopAppBar.kt
++++ b/src/main/java/org/kde/kdeconnect/ui/compose/KdeTopAppBar.kt
+@@ -24,7 +24,7 @@ import org.kde.kdeconnect_tp.R
+ @OptIn(ExperimentalMaterial3Api::class)
+ @Composable
+ fun KdeTopAppBar(
+-    title: String = stringResource(R.string.kde_connect),
++    title: String = stringResource(R.string.bridge_name),
+     subTitle: String? = null,
+     navIcon: ImageVector = Icons.AutoMirrored.Filled.ArrowBack,
+     navIconDescription: String = "",
+diff --git a/src/main/res/drawable-v24/ic_launcher_foreground.xml b/src/main/res/drawable-v24/ic_launcher_foreground.xml
+index 20b025f6b0c57f17f36ff6e02b434d96cbfa1eb0..08b48a5550cb75b22e4bf273d7b206f42d9d72b9 100644
+--- a/src/main/res/drawable-v24/ic_launcher_foreground.xml
++++ b/src/main/res/drawable-v24/ic_launcher_foreground.xml
+@@ -63,4 +63,10 @@
+         android:fillColor="#fffff8"
+         android:fillAlpha="0.5"/>
+   </group>
++  <path android:fillColor="#FFFFFF"
++      android:pathData="M69,59a9,9 0,1 0,0 18a9,9 0,1 0,0 -18Z" />
++  <path android:fillColor="#125982"
++      android:pathData="M69,60.5a7.5,7.5 0,1 0,0 15a7.5,7.5 0,1 0,0 -15Z" />
++  <path android:fillColor="#FFFFFF"
++      android:pathData="M67.75,63.5h2.5v3.25h3.25v2.5h-3.25v3.25h-2.5v-3.25h-3.25v-2.5h3.25Z" />
+ </vector>
+diff --git a/src/main/res/drawable-v24/ic_launcher_monochrome.xml b/src/main/res/drawable-v24/ic_launcher_monochrome.xml
+index e21c0bfe6a864e38e1811250900a56afd9e78292..d2264f8911e84df0ab432e0a9eeb8d85d5394a77 100644
+--- a/src/main/res/drawable-v24/ic_launcher_monochrome.xml
++++ b/src/main/res/drawable-v24/ic_launcher_monochrome.xml
+@@ -14,4 +14,6 @@
+         android:pathData="m47.69,47.38c-0.04,0 -0.08,0.01 -0.11,0.05 0,0 -1.38,1.38 -1.38,1.38 -0.06,0.06 -0.06,0.15 -0.02,0.22 0,0 1.61,2.66 1.61,2.66 -0.29,0.48 -0.52,1 -0.68,1.55 0,0 -2.96,0.62 -2.96,0.62C44.06,53.87 44,53.95 44,54.03v1.95c0,0.08 0.06,0.15 0.14,0.17 0,0 2.88,0.7 2.88,0.7 0.15,0.63 0.39,1.24 0.71,1.79 0,0 -1.67,2.54 -1.67,2.54 -0.05,0.07 -0.04,0.17 0.02,0.22 0,0 1.38,1.38 1.38,1.38 0.06,0.06 0.15,0.06 0.22,0.02 0,0 2.61,-1.58 2.61,-1.58 0.51,0.3 1.07,0.53 1.65,0.69 0,0 0.61,2.93 0.61,2.93 0.02,0.08 0.09,0.14 0.17,0.14h1.95c0.08,0 0.15,-0.05 0.17,-0.14 0,0 0.72,-2.94 0.72,-2.94 0.6,-0.16 1.17,-0.4 1.7,-0.71 0,0 2.58,1.69 2.58,1.69 0.07,0.05 0.17,0.04 0.22,-0.02 0,0 1.37,-1.38 1.37,-1.38 0.06,-0.06 0.07,-0.15 0.03,-0.22 0,0 -0.94,-1.55 -0.94,-1.55 0,0 -0.31,0.1 -0.31,0.1 -0.04,0.01 -0.09,-0.01 -0.12,-0.05 0,0 -0.59,-0.87 -1.37,-2.01 -0.93,1.81 -2.81,3.05 -4.99,3.05 -3.09,0 -5.59,-2.51 -5.59,-5.59 0,-2.27 1.36,-4.22 3.3,-5.1v-1.44c-0.35,0.12 -0.7,0.27 -1.02,0.45 -0,0 0,-0.01 0,-0.01 0,0 -2.63,-1.73 -2.63,-1.73 -0.04,-0.02 -0.07,-0.03 -0.11,-0.02 0,0 0,0 0,0zM55.66,43.85c0,0 -3.51,0.34 -3.51,0.34v14.48c0,0 3.48,-0.53 3.48,-0.53v-6.17c0,0 4.68,6.85 4.68,6.85 0,0 3.66,-1.16 3.66,-1.16 0,0 -4.79,-6.58 -4.79,-6.58 0,0 4.83,-6.21 4.83,-6.21 0,0 -3.74,-0.86 -3.74,-0.86 0,0 -4.64,6.21 -4.64,6.21 0,0 0.04,-6.36 0.04,-6.36z"
+         android:fillColor="#f2f2f2"/>
+   </group>
++  <path android:fillColor="#FFFFFF"
++      android:pathData="M73,61h3v4.5h4.5v3h-4.5v4.5h-3v-4.5h-4.5v-3h4.5Z" />
+ </vector>
+diff --git a/src/main/res/drawable/plus_badge.xml b/src/main/res/drawable/plus_badge.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5d038e2e8fca8d97021f34a737ef76259530207
+--- /dev/null
++++ b/src/main/res/drawable/plus_badge.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="48dp" android:height="48dp"
++    android:viewportWidth="108" android:viewportHeight="108">
++  <group android:scaleX="1.55" android:scaleY="1.55"
++      android:translateX="-28" android:translateY="-25">
++    <path android:fillColor="#FFFFFF"
++        android:pathData="M69,59a9,9 0,1 0,0 18a9,9 0,1 0,0 -18Z" />
++    <path android:fillColor="#125982"
++        android:pathData="M69,60.5a7.5,7.5 0,1 0,0 15a7.5,7.5 0,1 0,0 -15Z" />
++    <path android:fillColor="#FFFFFF"
++        android:pathData="M67.75,63.5h2.5v3.25h3.25v2.5h-3.25v3.25h-2.5v-3.25h-3.25v-2.5h3.25Z" />
++  </group>
++</vector>
+diff --git a/src/main/res/layout/nav_header.xml b/src/main/res/layout/nav_header.xml
+index bc1a7db1a6630195a97fa13cd445b3a44f29934d..bd80558430e80447645fb2a1b984c68a327e6c0b 100644
+--- a/src/main/res/layout/nav_header.xml
++++ b/src/main/res/layout/nav_header.xml
+@@ -42,7 +42,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+                 android:id="@+id/kdeconnect_label"
+                 android:layout_width="match_parent"
+                 android:layout_height="wrap_content"
+-                android:text="@string/kde_connect"
++                android:text="@string/bridge_name"
+                 android:textAppearance="?attr/textAppearanceHeadline6" />
+ 
+             <TextView
+diff --git a/src/main/res/layout/toolbar.xml b/src/main/res/layout/toolbar.xml
+index 411123cf4c04b0a86240ae6791d2a210f4ae4597..cd2c335c083eb8ef2e7e0bdbff4a4cfd2fe0394c 100644
+--- a/src/main/res/layout/toolbar.xml
++++ b/src/main/res/layout/toolbar.xml
+@@ -17,5 +17,5 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+         android:id="@+id/toolbar"
+         android:layout_width="match_parent"
+         android:layout_height="?attr/actionBarSize"
+-        tools:title="@string/kde_connect"/>
++        tools:title="@string/bridge_name"/>
+ </com.google.android.material.appbar.AppBarLayout>
+diff --git a/src/main/res/layout/widget_remotecommandplugin.xml b/src/main/res/layout/widget_remotecommandplugin.xml
+index 020d4b42df6241c9f7c9317a4ce1f8c3534275d6..7181d9ab72fa54da7b0525d4e2a2abfe1eac057c 100644
+--- a/src/main/res/layout/widget_remotecommandplugin.xml
++++ b/src/main/res/layout/widget_remotecommandplugin.xml
+@@ -38,7 +38,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+             android:layout_width="wrap_content"
+             android:layout_height="wrap_content"
+             android:ellipsize="marquee"
+-            android:text="@string/kde_connect"
++            android:text="@string/bridge_name"
+             android:fadingEdge="horizontal"
+             android:singleLine="true"
+             android:textColor="?attr/colorOnSecondary"
+diff --git a/src/main/res/mipmap-anydpi-v26/plus_launcher.xml b/src/main/res/mipmap-anydpi-v26/plus_launcher.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..80faec845c37ba08ccaa1b98b35c1329c779fb7d
+--- /dev/null
++++ b/src/main/res/mipmap-anydpi-v26/plus_launcher.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_launcher_background"/>
++    <foreground android:drawable="@drawable/ic_launcher_foreground"/>
++    <monochrome android:drawable="@drawable/ic_launcher_monochrome"/>
++</adaptive-icon>
+diff --git a/src/main/res/mipmap-anydpi/plus_launcher.xml b/src/main/res/mipmap-anydpi/plus_launcher.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbe330aceece75e76a7c81984b5e93423c4b19e8
+--- /dev/null
++++ b/src/main/res/mipmap-anydpi/plus_launcher.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_launcher" />
++    <item android:drawable="@drawable/plus_badge" />
++</layer-list>
+diff --git a/src/main/res/values/bridge.xml b/src/main/res/values/bridge.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..eeda790aea4907cd176bc3573506ac5c351d8148
+--- /dev/null
++++ b/src/main/res/values/bridge.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only -->
++<resources>
++    <string name="bridge_name" translatable="false">KDE Connect Plus</string>
++    <string name="bridge_about" translatable="false">KDE Connect Plus · Unofficial build</string>
++</resources>
+diff --git a/src/main/res/xml/fileprovider_paths.xml b/src/main/res/xml/fileprovider_paths.xml
+index 0052a8b49ff98d7b76d3ee9134fdbec2779e51dd..adc1d66190d23a7cebaaeb70cffe006c90aae9f6 100644
+--- a/src/main/res/xml/fileprovider_paths.xml
++++ b/src/main/res/xml/fileprovider_paths.xml
+@@ -11,5 +11,5 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+     <external-path
+         name="external_files"
+         path="." />
+-    <external-path name="images" path="Android/data/org.kde.kdeconnect_tp/files/Pictures" />
++    <external-files-path name="images" path="Pictures/" />
+ </paths>

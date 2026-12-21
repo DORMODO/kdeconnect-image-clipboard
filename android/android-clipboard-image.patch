@@ -1,0 +1,1197 @@
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardFloatingActivity.kt b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardFloatingActivity.kt
+index 4e155edde17fb6e551619315c77e903a6aa81461..69ce08f7485bbe69a9cb70a3b61702715bff8dbf 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardFloatingActivity.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardFloatingActivity.kt
+@@ -41,8 +41,7 @@ class ClipboardFloatingActivity : AppCompatActivity() {
+         super.onWindowFocusChanged(hasFocus)
+         if (hasFocus) {
+             // We are now sure that clipboard can be accessed from here.
+-            ClipboardListener.instance(this).onClipboardChanged()
+-            if (shouldShowToast()) {
++            if (ClipboardListener.instance(this).onClipboardChanged() && shouldShowToast()) {
+                 Toast.makeText(this, R.string.pref_plugin_clipboard_sent, Toast.LENGTH_SHORT).show()
+             }
+             finish()
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardImages.kt b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardImages.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb26a5e464916ef4d9a69ec99a1fcc39a331f4b7
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardImages.kt
+@@ -0,0 +1,102 @@
++/*
++ * SPDX-FileCopyrightText: 2026 KDE Connect contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++package org.kde.kdeconnect.plugins.clipboard
++
++import android.content.ClipData
++import android.content.Context
++import android.util.Log
++import androidx.core.content.FileProvider
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.launch
++import org.kde.kdeconnect.NetworkPacket.Payload
++import java.io.File
++
++/**
++ * One clipboard is shared by all devices. Serialize decoding and disk writes, but let any
++ * newer clipboard update supersede a transfer, including one blocked in a socket read.
++ * The listener lock protects the pending transfer and the final clipboard write together.
++ */
++internal class ClipboardImages(private val listener: ClipboardListener, private val context: Context) {
++    private class Transfer(val owner: ClipboardPlugin, val payload: Payload)
++
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++    private val serial = Dispatchers.IO.limitedParallelism(1)
++    private var pending: Transfer? = null
++
++    val hasPending: Boolean get() = synchronized(listener) { pending != null }
++
++    fun cancel(owner: ClipboardPlugin? = null) {
++        synchronized(listener) {
++            val transfer = pending ?: return
++            if (owner != null && transfer.owner !== owner) return
++            pending = null
++            scope.launch { transfer.payload.close() }
++        }
++    }
++
++    fun receive(owner: ClipboardPlugin, payload: Payload) {
++        synchronized(listener) {
++            cancel()
++            val transfer = Transfer(owner, payload)
++            pending = transfer
++            scope.launch(serial) { download(transfer) }
++        }
++    }
++
++    private fun download(transfer: Transfer) {
++        if (synchronized(listener) { pending !== transfer }) return
++        // A coroutine timeout alone cannot interrupt a blocking socket read.
++        val timeout = scope.launch {
++            delay(30_000)
++            synchronized(listener) {
++                if (pending === transfer) cancel()
++            }
++        }
++
++        try {
++            val input = transfer.payload.inputStream ?: return
++            val bytes = ClipboardPng.read(input, transfer.payload.payloadSize) ?: return
++            if (synchronized(listener) { pending !== transfer }) return
++
++            val directory = File(context.cacheDir, "clipboard-images")
++            directory.mkdirs()
++            val file = File.createTempFile("image-", ".png", directory)
++            var published = false
++            try {
++                file.writeBytes(bytes)
++                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
++                val clip = ClipData.newUri(context.contentResolver, null, uri)
++                if (!clip.description.hasMimeType("image/png")) return
++                synchronized(listener) {
++                    if (pending !== transfer) return
++                    listener.setImage(clip)
++                    published = true
++                }
++            } finally {
++                if (!published) file.delete()
++            }
++
++            // Keep the previous URI readable until its replacement succeeds.
++            directory.listFiles()?.forEach { if (it != file) it.delete() }
++        } catch (_: Exception) {
++            Log.w("ClipboardImages", "Could not receive clipboard image")
++        } finally {
++            timeout.cancel()
++            // cancel() already took responsibility for closing superseded transfers.
++            val close = synchronized(listener) {
++                if (pending === transfer) {
++                    pending = null
++                    true
++                } else false
++            }
++            if (close) transfer.payload.close()
++        }
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardListener.kt b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardListener.kt
+index 90952454a4fd1c4f4a9e0858bbfd9a756e100279..bec6bbd11eb4a65a183c97af3aeec708865dde83 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardListener.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardListener.kt
+@@ -10,9 +10,8 @@ import android.content.ClipData
+ import android.content.ClipDescription
+ import android.content.ClipboardManager
+ import android.content.Context
++import android.net.Uri
+ import android.os.Build
+-import android.os.Handler
+-import android.os.Looper
+ import androidx.core.content.getSystemService
+ import org.kde.kdeconnect.helpers.ThreadHelper
+ import org.kde.kdeconnect_tp.BuildConfig
+@@ -21,6 +20,14 @@ import java.io.InputStreamReader
+ import java.text.SimpleDateFormat
+ import java.util.Date
+ import java.util.Locale
++import java.util.concurrent.CopyOnWriteArraySet
++
++// coerceToText() can read the contents of a URI or turn a private image URI into text.
++internal fun ClipData.textForSync(): String? {
++    if (itemCount == 0 || description.hasMimeType("image/*")) return null
++    val item = getItemAt(0)
++    return if (item.uri == null) item.text?.toString() else null
++}
+ 
+ class ClipboardListener {
+     enum class ClipboardContentType {
+@@ -32,7 +39,7 @@ class ClipboardListener {
+         fun clipboardChanged(content: String, contentType: ClipboardContentType)
+     }
+ 
+-    private val observers: HashSet<ClipboardObserver> = HashSet()
++    private val observers = CopyOnWriteArraySet<ClipboardObserver>()
+ 
+     private val context: Context
+     var currentContent: String? = null
+@@ -42,14 +49,16 @@ class ClipboardListener {
+     var updateTimestamp: Long = 0
+         private set
+ 
+-    private lateinit var cm: ClipboardManager
++    private val cm: ClipboardManager
++    private var currentImage: Uri? = null
++    private var writingImage = false
++    internal val images: ClipboardImages
+ 
+     private constructor(ctx: Context) {
+         context = ctx.applicationContext
+-        Handler(Looper.getMainLooper()).post {
+-            cm = context.getSystemService<ClipboardManager>()!!
+-            cm.addPrimaryClipChangedListener { this.onClipboardChanged() }
+-        }
++        cm = context.getSystemService<ClipboardManager>()!!
++        images = ClipboardImages(this, context)
++        cm.addPrimaryClipChangedListener { onClipboardChanged() }
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && ClipboardPlugin.canSyncAutomatically(context)) {
+             ThreadHelper.runOnNewThread {
+                 try {
+@@ -76,45 +85,76 @@ class ClipboardListener {
+         observers.remove(observer)
+     }
+ 
+-    fun onClipboardChanged() {
+-        try {
+-            val clip = cm.primaryClip!!
+-            val item = clip.getItemAt(0)
+-            val content = item.coerceToText(context).toString()
+-            val contentType = detectContentType(clip)
+-
+-            if (content == currentContent && contentType == currentContentType) {
+-                return
+-            }
+-            updateTimestamp = System.currentTimeMillis()
+-            currentContent = content
+-            currentContentType = contentType
++    @Synchronized
++    fun onClipboardChanged(): Boolean {
++        if (writingImage) return false
++        val clip = try {
++            cm.primaryClip
++        } catch (_: SecurityException) {
++            return false
++        }
+ 
+-            for (observer in observers) {
+-                observer.clipboardChanged(content, contentType)
++        val content = clip?.textForSync()
++        if (content == null) {
++            // An asynchronous notification of our own write may arrive during the next transfer.
++            if (currentImage != null && clip != null && clip.itemCount > 0 && clip.getItemAt(0).uri == currentImage) {
++                return false
+             }
+-        } catch (_: Exception) {
+-            //Probably clipboard was not text
++            images.cancel()
++            rememberNonText(null)
++            return false
+         }
++        val contentType = detectContentType(clip)
++        // A fresh copy supersedes an image even if its text needs no retransmission.
++        val duplicate = content == currentContent && contentType == currentContentType
++        if (duplicate && !images.hasPending) return false
++        images.cancel()
++        updateTimestamp = System.currentTimeMillis()
++        if (duplicate) return false
++
++        currentImage = null
++        currentContent = content
++        currentContentType = contentType
++        for (observer in observers) {
++            observer.clipboardChanged(content, contentType)
++        }
++        return true
+     }
+ 
++    @Synchronized
+     fun setText(text: String?) {
+-        if (this::cm.isInitialized) {
+-            if (text == currentContent) {
+-                return
+-            }
+-            updateTimestamp = System.currentTimeMillis()
+-            currentContent = text
+-            currentContentType = ClipboardContentType.Text
+-            cm.setPrimaryClip(ClipData.newPlainText(null, text))
++        images.cancel()
++        if (text == currentContent) return
++        currentImage = null
++        updateTimestamp = System.currentTimeMillis()
++        currentContent = text
++        currentContentType = ClipboardContentType.Text
++        cm.setPrimaryClip(ClipData.newPlainText(null, text))
++    }
++
++    @Synchronized
++    internal fun setImage(clip: ClipData) {
++        writingImage = true
++        try {
++            cm.setPrimaryClip(clip)
++            rememberNonText(clip.getItemAt(0).uri)
++        } finally {
++            writingImage = false
+         }
+     }
+ 
++    private fun rememberNonText(uri: Uri?) {
++        currentImage = uri
++        currentContent = null
++        currentContentType = ClipboardContentType.Text
++        updateTimestamp = System.currentTimeMillis()
++    }
++
+     companion object {
+         private var _instance: ClipboardListener? = null
+ 
++        @Synchronized
+         fun instance(context: Context): ClipboardListener {
+-            // FIXME: The _instance we return won't be completely initialized yet since initialization happens on a new thread (why?)
+             return _instance ?: ClipboardListener(context).also { _instance = it }
+         }
+ 
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPlugin.kt
+index 3a7042378084175060d1d01d64ec82327ca9b339..454f964f0b5cb09a4b78ec5a36976f5cf19cc8b3 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPlugin.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPlugin.kt
+@@ -7,14 +7,15 @@ package org.kde.kdeconnect.plugins.clipboard
+ 
+ import android.Manifest
+ import android.app.Activity
+-import android.content.ClipData
+ import android.content.ClipboardManager
+ import android.content.Context
++import android.content.SharedPreferences
+ import android.content.pm.PackageManager
+ import android.os.Build
+ import android.widget.Toast
+ import androidx.annotation.VisibleForTesting
+ import androidx.core.content.ContextCompat
++import androidx.core.content.edit
+ import androidx.core.content.getSystemService
+ import org.kde.kdeconnect.NetworkPacket
+ import org.kde.kdeconnect.plugins.Plugin
+@@ -24,7 +25,13 @@ import org.kde.kdeconnect.ui.PluginSettingsFragment
+ import org.kde.kdeconnect_tp.R
+ 
+ @LoadablePlugin
+-class ClipboardPlugin : Plugin() {
++class ClipboardPlugin : Plugin(), SharedPreferences.OnSharedPreferenceChangeListener {
++    private var active = false
++    private var receivingImages = false
++
++    private val receiveImagesKey: String
++        get() = context.getString(R.string.clipboard_preference_key_receive_images)
++
+     override val displayName: String
+         get() = context.resources.getString(R.string.pref_plugin_clipboard)
+ 
+@@ -40,38 +47,78 @@ class ClipboardPlugin : Plugin() {
+     }
+ 
+     override fun onPacketReceived(np: NetworkPacket): Boolean {
+-        val content = np.getString("content")
+-        when (np.type) {
+-            (PACKET_TYPE_CLIPBOARD) -> {
+-                ClipboardListener.instance(context).setText(content)
+-                return true
+-            }
+-            (PACKET_TYPE_CLIPBOARD_CONNECT) -> {
+-                val packetTime = np.getLong("timestamp")
+-                // If the packetTime is 0, it means the timestamp is unknown (so do nothing).
+-                if (packetTime == 0L || packetTime < ClipboardListener.instance(context).updateTimestamp) {
+-                    return false
+-                }
+-                if ("content" in np) { // change clipboard if content is in NetworkPacket
+-                    ClipboardListener.instance(context).setText(content)
+-                }
+-                return true
++        if (np.type == PACKET_TYPE_CLIPBOARD_IMAGE) return handleImagePacket(np)
++        if (np.type != PACKET_TYPE_CLIPBOARD && np.type != PACKET_TYPE_CLIPBOARD_CONNECT) {
++            throw UnsupportedOperationException("Unknown packet type: ${np.type}")
++        }
++        np.payload?.let {
++            it.close()
++            return false
++        }
++        val content = np.getStringOrNull("content") ?: return false
++        val listener = ClipboardListener.instance(context)
++        synchronized(listener) {
++            if (np.type == PACKET_TYPE_CLIPBOARD_CONNECT) {
++                // A reconnect snapshot must not displace a live transfer.
++                val timestamp = np.getLong("timestamp")
++                if (timestamp <= 0 || timestamp < listener.updateTimestamp || listener.images.hasPending) return false
+             }
+-            else -> throw UnsupportedOperationException("Unknown packet type: ${np.type}")
++            listener.setText(content)
++        }
++        return true
++    }
++
++    @Synchronized
++    private fun handleImagePacket(np: NetworkPacket): Boolean {
++        val payload = np.payload
++        if (payload == null) {
++            if (!active || np.hasPayloadTransferInfo() || !np.getBoolean("request") ||
++                "enabled" in np || "mimeType" in np
++            ) return false
++            return updateImageStatus(requested = true)
++        }
++
++        if (!receivingImages || "request" in np || "enabled" in np ||
++            np.getString("mimeType") != "image/png" || payload.inputStream == null ||
++            !ClipboardPng.validSize(payload.payloadSize)
++        ) {
++            payload.close()
++            return false
+         }
++
++        ClipboardListener.instance(context).images.receive(this, payload)
++        return true
++    }
++
++    // The identity packet advertises capabilities for the whole app, not per-device consent.
++    @Synchronized
++    private fun updateImageStatus(requested: Boolean = false): Boolean {
++        val enabled = active && preferences.getBoolean(receiveImagesKey, false) &&
++            device.supportsPacketType(PACKET_TYPE_CLIPBOARD_IMAGE) && device.canSendPacketType(PACKET_TYPE_CLIPBOARD_IMAGE)
++        if (enabled == receivingImages && !requested) return false
++
++        receivingImages = enabled
++        if (!enabled) ClipboardListener.instance(context).images.cancel(this)
++        if (!device.isReachable || !device.supportsPacketType(PACKET_TYPE_CLIPBOARD_IMAGE)) return false
++        device.sendPacket(NetworkPacket(PACKET_TYPE_CLIPBOARD_IMAGE).apply { this["enabled"] = enabled })
++        return true
+     }
+ 
+-    private val observer: ClipboardObserver = object : ClipboardObserver {
++    override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences, key: String?) {
++        if (key == null || key == receiveImagesKey) updateImageStatus()
++    }
++
++    override fun onDeviceUnpaired(context: Context, deviceId: String) {
++        preferences.edit { remove(receiveImagesKey) }
++    }
++
++    private fun skipSensitive(type: ClipboardListener.ClipboardContentType): Boolean =
++        type == ClipboardListener.ClipboardContentType.Password &&
++            preferences.getBoolean(context.getString(R.string.clipboard_preference_key_skip_sensitive), false)
++
++    private val observer = object : ClipboardObserver {
+         override fun clipboardChanged(content: String, contentType: ClipboardListener.ClipboardContentType) {
+-            if (contentType == ClipboardListener.ClipboardContentType.Password &&
+-                preferences.getBoolean(
+-                    context.getString(R.string.clipboard_preference_key_skip_sensitive),
+-                    false,
+-                )
+-            ) {
+-                return
+-            }
+-            propagateClipboard(content)
++            if (!skipSensitive(contentType)) propagateClipboard(content)
+         }
+     }
+ 
+@@ -83,35 +130,39 @@ class ClipboardPlugin : Plugin() {
+     }
+ 
+     private fun sendConnectPacket() {
+-        val content = ClipboardListener.instance(context).currentContent ?: return // Send clipboard only if it had been initialized
+-        if (ClipboardListener.instance(context).currentContentType == ClipboardListener.ClipboardContentType.Password &&
+-            preferences.getBoolean(
+-                context.getString(R.string.clipboard_preference_key_skip_sensitive),
+-                false,
+-            )
+-        ) {
+-            return
++        val listener = ClipboardListener.instance(context)
++        synchronized(listener) {
++            if (listener.images.hasPending) return
++            val content = listener.currentContent ?: return
++            if (skipSensitive(listener.currentContentType)) return
++            val np = NetworkPacket(PACKET_TYPE_CLIPBOARD_CONNECT)
++            np["timestamp"] = listener.updateTimestamp
++            np["content"] = content
++            device.sendPacket(np)
+         }
+-        val np = NetworkPacket(PACKET_TYPE_CLIPBOARD_CONNECT)
+-        val timestamp = ClipboardListener.instance(context).updateTimestamp
+-        np["timestamp"] = timestamp
+-        np["content"] = content
+-        device.sendPacket(np)
+     }
+ 
+-
++    @Synchronized
+     override fun onCreate() {
++        active = true
+         ClipboardListener.instance(context).registerObserver(observer)
++        preferences.registerOnSharedPreferenceChangeListener(this)
+         sendConnectPacket()
++        updateImageStatus()
+     }
+ 
++    @Synchronized
+     override fun onDestroy() {
++        active = false
++        preferences.unregisterOnSharedPreferenceChangeListener(this)
+         ClipboardListener.instance(context).removeObserver(observer)
++        updateImageStatus()
+     }
+ 
+-    override val supportedPacketTypes: Array<String> = arrayOf(PACKET_TYPE_CLIPBOARD, PACKET_TYPE_CLIPBOARD_CONNECT)
++    override val supportedPacketTypes: Array<String> =
++        arrayOf(PACKET_TYPE_CLIPBOARD, PACKET_TYPE_CLIPBOARD_CONNECT, PACKET_TYPE_CLIPBOARD_IMAGE)
+ 
+-    override val outgoingPacketTypes: Array<String> = arrayOf(PACKET_TYPE_CLIPBOARD, PACKET_TYPE_CLIPBOARD_CONNECT)
++    override val outgoingPacketTypes: Array<String> = supportedPacketTypes.copyOf()
+ 
+     override fun getUiButtons(): List<PluginUiButton> {
+         return if (!canSyncAutomatically(context)) {
+@@ -137,18 +188,21 @@ class ClipboardPlugin : Plugin() {
+     private fun userInitiatedSendClipboard() {
+         if (isDeviceInitialized) {
+             val clipboardManager = context.getSystemService<ClipboardManager>()!!
+-            val item: ClipData.Item
+-            if (clipboardManager.hasPrimaryClip()) {
+-                item = clipboardManager.primaryClip!!.getItemAt(0)
+-                val content = item.coerceToText(this.context).toString()
+-                // Don't check if the content is sensitive, just send it
+-                this.propagateClipboard(content)
+-                Toast.makeText(this.context, R.string.pref_plugin_clipboard_sent, Toast.LENGTH_SHORT).show()
+-            }
++            val content = clipboardManager.primaryClip?.textForSync() ?: return
++            // The user explicitly requested this transfer, even for sensitive text.
++            propagateClipboard(content)
++            Toast.makeText(context, R.string.pref_plugin_clipboard_sent, Toast.LENGTH_SHORT).show()
+         }
+     }
+ 
+     companion object {
++        /**
++         * A PNG body contains {"mimeType":"image/png"} with a binary payload.
++         * Without a payload the sender can ask {"request":true} and the receiver
++         * advertises {"enabled":true|false}. Android only sends control packets.
++         */
++        private const val PACKET_TYPE_CLIPBOARD_IMAGE = "kdeconnect.clipboard.image"
++
+         /**
+          * Packet containing just clipboard contents, sent when a device updates its clipboard.
+          *
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPng.kt b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPng.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..7464366431a98bf03a56a72f0978c4c32592e6c2
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPng.kt
+@@ -0,0 +1,134 @@
++/*
++ * SPDX-FileCopyrightText: 2026 KDE Connect contributors
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++package org.kde.kdeconnect.plugins.clipboard
++
++import java.io.DataInputStream
++import java.io.IOException
++import java.io.InputStream
++import java.nio.ByteBuffer
++import java.util.zip.CRC32
++import java.util.zip.DataFormatException
++import java.util.zip.Inflater
++
++/** Check static, non-interlaced PNG screenshots before exposing them to another app. */
++internal object ClipboardPng {
++    const val MAX_BYTES = 8 * 1024 * 1024
++    private const val MAX_EDGE = 4096
++    private const val MAX_PIXELS = 8 * 1024 * 1024
++    private const val SIGNATURE = -8552249625308161526L // 89 50 4e 47 0d 0a 1a 0a
++
++    // Signature, IHDR, IDAT framing and IEND. Reject impossible sizes before queuing IO.
++    fun validSize(size: Long): Boolean = size in 57L..MAX_BYTES.toLong()
++
++    /** The caller owns and closes the NetworkPacket.Payload, including on short reads. */
++    fun read(input: InputStream, size: Long): ByteArray? {
++        if (!validSize(size)) return null
++        val bytes = ByteArray(size.toInt())
++        return try {
++            DataInputStream(input).readFully(bytes)
++            bytes.takeIf { valid(it) }
++        } catch (_: IOException) {
++            null
++        } catch (_: DataFormatException) {
++            null
++        }
++    }
++
++    private data class Header(val rowBytes: Int, val height: Int, val color: Int, val depth: Int) {
++        fun acceptsPalette(length: Int): Boolean {
++            if (color == 0 || color == 4 || length !in 3..768 || length % 3 != 0) return false
++            return color != 3 || length / 3 <= (1 shl depth)
++        }
++    }
++
++    private fun readHeader(buffer: ByteBuffer): Header? {
++        if (buffer.long != SIGNATURE || buffer.int != 13 || buffer.int != 0x49484452) return null // IHDR
++        val width = buffer.int
++        val height = buffer.int
++        if (width !in 1..MAX_EDGE || height !in 1..MAX_EDGE || width * height > MAX_PIXELS) return null
++        val depth = buffer.get().toInt()
++        val color = buffer.get().toInt()
++        val channels = when (color) {
++            0, 3 -> 1
++            2 -> 3
++            4 -> 2
++            6 -> 4
++            else -> return null
++        }
++        if (depth !in intArrayOf(1, 2, 4, 8, 16) || (depth < 8 && channels > 1) ||
++            (depth == 16 && color == 3)
++        ) return null
++        // Compression, filter method and interlace method must all be zero.
++        repeat(3) { if (buffer.get().toInt() != 0) return null }
++        return Header(1 + (width * channels * depth + 7) / 8, height, color, depth)
++    }
++
++    private fun valid(bytes: ByteArray): Boolean {
++        val buffer = ByteBuffer.wrap(bytes)
++        val header = readHeader(buffer) ?: return false
++        buffer.position(8) // Revisit IHDR for the CRC check.
++        val crc = CRC32()
++        val inflater = Inflater()
++        try {
++            var palette = false
++            var dataStarted = false
++            var dataEnded = false
++            var chunks = 0
++            val scratch = ByteArray(16384)
++            while (buffer.remaining() >= 12 && ++chunks <= 8192) {
++                val length = buffer.int
++                if (length !in 0..buffer.remaining() - 8) return false
++                val type = String(bytes, buffer.position(), 4, Charsets.US_ASCII)
++                val start = buffer.position() + 4
++                val end = start + length
++                crc.reset()
++                crc.update(bytes, start - 4, length + 4)
++                if (crc.value.toInt() != buffer.getInt(end)) return false
++                if (dataStarted && type != "IDAT") dataEnded = true
++                when (type) {
++                    "IHDR" -> if (chunks != 1) return false
++                    "PLTE" -> {
++                        if (dataStarted || palette || !header.acceptsPalette(length)) return false
++                        palette = true
++                    }
++                    "IDAT" -> {
++                        if (dataEnded || (header.color == 3 && !palette)) return false
++                        dataStarted = true
++                        if (length > 0) {
++                            if (inflater.finished()) return false
++                            inflater.setInput(bytes, start, length)
++                            if (!checkRows(inflater, scratch, header.rowBytes, header.height)) return false
++                        }
++                    }
++                    "IEND" -> return length == 0 && end + 4 == bytes.size && dataStarted &&
++                        inflater.finished() && inflater.totalOut == header.rowBytes * header.height
++                    "acTL", "fcTL", "fdAT" -> return false
++                    else -> if (type[0] !in 'a'..'z') return false // Unknown critical chunk
++                }
++                buffer.position(end + 4)
++            }
++            return false
++        } finally {
++            inflater.end()
++        }
++    }
++
++    // Bound inflation and check scanline filters without allocating a full-resolution bitmap.
++    private fun checkRows(inflater: Inflater, scratch: ByteArray, rowBytes: Int, height: Int): Boolean {
++        while (!inflater.finished()) {
++            val offset = inflater.totalOut
++            val count = inflater.inflate(scratch)
++            if (count == 0) return inflater.needsInput() && !inflater.needsDictionary()
++            if (inflater.totalOut > rowBytes * height) return false
++            var filter = (rowBytes - offset % rowBytes) % rowBytes
++            while (filter < count) {
++                if (scratch[filter].toInt() !in 0..4) return false
++                filter += rowBytes
++            }
++        }
++        return inflater.remaining == 0
++    }
++}
+diff --git a/src/main/res/values/strings.xml b/src/main/res/values/strings.xml
+index 77cb5972b4fa300dc6168d6478d26d24b1ba343f..4c0ac89cc8ed598e7990b3a759960a6d2da83a8b 100644
+--- a/src/main/res/values/strings.xml
++++ b/src/main/res/values/strings.xml
+@@ -31,6 +31,9 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+     <string name="pref_plugin_clipboard">Clipboard sync</string>
+     <string name="pref_plugin_clipboard_desc">Share the clipboard content</string>
+     <string name="pref_plugin_clipboard_sent">Clipboard Sent</string>
++    <string name="clipboard_preference_key_receive_images" translatable="false">clipboard_receive_images</string>
++    <string name="clipboard_preference_title_receive_images">Receive clipboard images</string>
++    <string name="clipboard_preference_summary_receive_images">Let this device replace your clipboard with copied PNG images up to 8 MiB</string>
+     <string name="clipboard_preference_key_skip_sensitive" translatable="false">clipboard_skip_sensitive_sync</string>
+     <string name="clipboard_preference_title_skip_sensitive">Skip sensitive clipboard sync</string>
+     <string name="clipboard_preference_summary_skip_sensitive">Don\'t auto-sync passwords or other content marked as sensitive</string>
+diff --git a/src/main/res/xml/clipboardplugin_preferences.xml b/src/main/res/xml/clipboardplugin_preferences.xml
+index e42b207c6395a3d3ab04fd9237a5244e00d04f61..95f9b10b63828fe83fcde8f94dffb7569a28d458 100644
+--- a/src/main/res/xml/clipboardplugin_preferences.xml
++++ b/src/main/res/xml/clipboardplugin_preferences.xml
+@@ -18,4 +18,10 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+         android:summary="@string/clipboard_preference_summary_skip_sensitive"
+         android:title="@string/clipboard_preference_title_skip_sensitive" />
+ 
++    <SwitchPreference
++        android:defaultValue="false"
++        android:key="@string/clipboard_preference_key_receive_images"
++        android:summary="@string/clipboard_preference_summary_receive_images"
++        android:title="@string/clipboard_preference_title_receive_images" />
++
+ </androidx.preference.PreferenceScreen>
+diff --git a/src/main/res/xml/fileprovider_paths.xml b/src/main/res/xml/fileprovider_paths.xml
+index 62f0b5fbb675b6a98a0e2acdbed5187892317311..0052a8b49ff98d7b76d3ee9134fdbec2779e51dd 100644
+--- a/src/main/res/xml/fileprovider_paths.xml
++++ b/src/main/res/xml/fileprovider_paths.xml
+@@ -7,6 +7,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+ -->
+ 
+ <paths>
++    <cache-path name="clipboard_images" path="clipboard-images/" />
+     <external-path
+         name="external_files"
+         path="." />
+diff --git a/src/test/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPluginTest.kt b/src/test/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPluginTest.kt
+index 75a55d4488cd0d2d54f05ce38c87c8edfc35b803..7ca714ac8b2c568527e75a4535891b1936d62703 100644
+--- a/src/test/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPluginTest.kt
++++ b/src/test/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPluginTest.kt
+@@ -1,13 +1,22 @@
+ package org.kde.kdeconnect.plugins.clipboard
+ 
+ import android.app.Application
++import android.content.ClipData
++import android.content.ClipboardManager
++import android.content.ContentProvider
++import android.content.ContentValues
+ import android.content.Context
++import android.database.Cursor
++import android.net.Uri
++import androidx.core.content.FileProvider
+ import androidx.test.core.app.ApplicationProvider
+ import androidx.test.ext.junit.runners.AndroidJUnit4
+ import io.mockk.every
+ import io.mockk.mockk
+ import io.mockk.mockkObject
++import io.mockk.mockkStatic
+ import io.mockk.spyk
++import io.mockk.unmockkObject
+ import io.mockk.verify
+ import org.junit.After
+ import org.junit.Assert
+@@ -18,11 +27,20 @@ import org.kde.kdeconnect.Device
+ import org.kde.kdeconnect.MockSharedPreference
+ import org.kde.kdeconnect.NetworkPacket
+ import org.kde.kdeconnect_tp.R
++import org.robolectric.Robolectric
++import org.robolectric.util.ReflectionHelpers
++import java.io.ByteArrayInputStream
++import java.io.File
++import java.io.InputStream
++import java.util.Base64
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
+ 
+ @RunWith(AndroidJUnit4::class)
+ class ClipboardPluginTest {
+     private lateinit var clipboardPlugin: ClipboardPlugin
+     private lateinit var clipboardListener: ClipboardListener
++    private lateinit var realListener: ClipboardListener
+     private lateinit var context: Application
+     private lateinit var device: Device
+     private lateinit var preferences: MockSharedPreference
+@@ -30,6 +48,8 @@ class ClipboardPluginTest {
+ 
+     private companion object {
+         const val SKIP_SENSITIVE_PREF_KEY = "clipboard_skip_sensitive_sync"
++        const val RECEIVE_IMAGES_KEY = "clipboard_receive_images"
++        const val IMAGE_TYPE = "kdeconnect.clipboard.image"
+         const val PREFERENCES_NAME = "testDevice_ClipboardPlugin_preferences"
+     }
+ 
+@@ -39,9 +59,15 @@ class ClipboardPluginTest {
+         context = spyk(ApplicationProvider.getApplicationContext()) {
+             every { getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE) } returns preferences
+             every { getString(R.string.clipboard_preference_key_skip_sensitive) } returns SKIP_SENSITIVE_PREF_KEY
++            every { getString(R.string.clipboard_preference_key_receive_images) } returns RECEIVE_IMAGES_KEY
+         }
+ 
+-        val realListener = ClipboardListener.instance(context)
++        // The process-wide listener keeps its last timestamp and ClipboardManager.
++        // Give every Robolectric application its own listener, including image IO.
++        realListener = ReflectionHelpers.callConstructor(
++            ClipboardListener::class.java,
++            ReflectionHelpers.ClassParameter.from(Context::class.java, context),
++        )
+         clipboardListener = spyk(realListener)
+ 
+         mockkObject(ClipboardListener.Companion)
+@@ -49,6 +75,9 @@ class ClipboardPluginTest {
+ 
+         device = mockk {
+             every { deviceId } returns "testDevice"
++            every { isReachable } returns true
++            every { supportsPacketType(IMAGE_TYPE) } returns true
++            every { canSendPacketType(IMAGE_TYPE) } returns true
+             every { sendPacket(any()) } answers {
+                 packet = arg<NetworkPacket>(0)
+             }
+@@ -61,6 +90,8 @@ class ClipboardPluginTest {
+ 
+     @After
+     fun cleanup() {
++        clipboardPlugin.onDestroy()
++        unmockkObject(ClipboardListener.Companion)
+         packet = null // Remove old capture packet
+         preferences.edit().clear().apply()
+     }
+@@ -177,4 +208,251 @@ class ClipboardPluginTest {
+         Assert.assertEquals("kdeconnect.clipboard", sentPacket.type)
+         Assert.assertEquals(content, sentPacket.getString("content"))
+     }
++
++    private fun imagePacket(input: InputStream, size: Long = 100, mimeType: String = "image/png") =
++        NetworkPacket(IMAGE_TYPE).apply {
++            this["mimeType"] = mimeType
++            payload = NetworkPacket.Payload(input, size)
++        }
++
++    private fun assertImageStatus(enabled: Boolean) {
++        val status = checkNotNull(packet)
++        Assert.assertEquals(IMAGE_TYPE, status.type)
++        Assert.assertTrue("enabled" in status)
++        Assert.assertEquals(enabled, status.getBoolean("enabled"))
++        Assert.assertNull(status.payload)
++        Assert.assertFalse("content" in status)
++        packet = null
++    }
++
++    @Test
++    fun imagesAreOptInAndStatusCanBeRequested() {
++        clipboardPlugin.onCreate()
++        val request = NetworkPacket(IMAGE_TYPE).apply { this["request"] = true }
++        Assert.assertTrue(clipboardPlugin.onPacketReceived(request))
++        assertImageStatus(false)
++
++        preferences.edit().putBoolean(RECEIVE_IMAGES_KEY, true).apply()
++        clipboardPlugin.onSharedPreferenceChanged(preferences, RECEIVE_IMAGES_KEY)
++        assertImageStatus(true)
++        Assert.assertTrue(clipboardPlugin.onPacketReceived(request))
++        assertImageStatus(true)
++
++        preferences.edit().putBoolean(RECEIVE_IMAGES_KEY, false).apply()
++        clipboardPlugin.onSharedPreferenceChanged(preferences, RECEIVE_IMAGES_KEY)
++        assertImageStatus(false)
++    }
++
++    @Test
++    fun advertisesConsentOnConnectionAndRevokesItWhenDisabled() {
++        preferences.edit().putBoolean(RECEIVE_IMAGES_KEY, true).apply()
++        clipboardPlugin.onCreate()
++        assertImageStatus(true)
++        clipboardPlugin.onDestroy()
++        assertImageStatus(false)
++        clipboardPlugin.onDeviceUnpaired(context, device.deviceId)
++        Assert.assertFalse(preferences.contains(RECEIVE_IMAGES_KEY))
++    }
++
++    @Test
++    fun legacyDeviceDoesNotReceiveImageControlPackets() {
++        every { device.supportsPacketType(IMAGE_TYPE) } returns false
++        preferences.edit().putBoolean(RECEIVE_IMAGES_KEY, true).apply()
++        clipboardPlugin.onCreate()
++        verify(exactly = 0) { device.sendPacket(match { it.type == IMAGE_TYPE }) }
++    }
++
++    @Test
++    fun rejectsDisabledOversizeAndNonPngPayloadsWithoutReadingThem() {
++        fun reject(size: Long, mime: String) {
++            var closed = false
++            val input = object : InputStream() {
++                override fun read(): Int = error("Unexpected read")
++                override fun close() { closed = true }
++            }
++            Assert.assertFalse(clipboardPlugin.onPacketReceived(imagePacket(input, size, mime)))
++            Assert.assertTrue(closed)
++        }
++        clipboardPlugin.onCreate()
++        reject(100, "image/png")
++        preferences.edit().putBoolean(RECEIVE_IMAGES_KEY, true).apply()
++        clipboardPlugin.onSharedPreferenceChanged(preferences, RECEIVE_IMAGES_KEY)
++        reject(0, "image/png")
++        reject(56, "image/png")
++        reject(-1, "image/png")
++        reject(ClipboardPng.MAX_BYTES + 1L, "image/png")
++        reject(100, "image/jpeg")
++        reject(100, "application/octet-stream")
++    }
++
++    // Unit tests do not load Android manifest resources. Supply the MIME lookup that
++    // FileProvider normally provides, but exercise real cache files and ClipData.newUri.
++    class PngProvider : ContentProvider() {
++        override fun onCreate() = true
++        override fun getType(uri: Uri) = "image/png"
++        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
++        override fun delete(uri: Uri, where: String?, args: Array<out String>?) = 0
++        override fun update(uri: Uri, values: ContentValues?, where: String?, args: Array<out String>?) = 0
++        override fun query(
++            uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, sort: String?,
++        ): Cursor? = null
++    }
++
++    @Test
++    fun receivesPngAsReadableImageAndRemovesPreviousFile() {
++        every { ClipboardListener.instance(context) } returns realListener
++        val authority = "${context.packageName}.fileprovider"
++        Robolectric.setupContentProvider(PngProvider::class.java, authority)
++        val manager = checkNotNull(context.getSystemService(ClipboardManager::class.java))
++        val bytes = Base64.getDecoder().decode(
++            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaPj/HwAEggJ/59habAAAAABJRU5ErkJggg=="
++        )
++        preferences.edit().putBoolean(RECEIVE_IMAGES_KEY, true).apply()
++        clipboardPlugin.onCreate()
++        realListener.setText("before")
++        mockkStatic(FileProvider::class) {
++            val files = mutableListOf<File>()
++            every { FileProvider.getUriForFile(any(), authority, capture(files)) } answers {
++                Uri.parse("content://$authority/clipboard_images/${thirdArg<File>().name}")
++            }
++            repeat(2) {
++                val closed = CountDownLatch(1)
++                val input = object : ByteArrayInputStream(bytes) {
++                    override fun close() = closed.countDown()
++                }
++                Assert.assertTrue(clipboardPlugin.onPacketReceived(imagePacket(input, bytes.size.toLong())))
++                Assert.assertTrue(closed.await(5, TimeUnit.SECONDS))
++                val clip = checkNotNull(manager.primaryClip)
++                Assert.assertTrue(clip.description.hasMimeType("image/png"))
++                val uri = checkNotNull(clip.getItemAt(0).uri)
++                Assert.assertEquals("content", uri.scheme)
++                Assert.assertEquals(authority, uri.authority)
++                Assert.assertEquals(files.last().name, uri.lastPathSegment)
++                Assert.assertArrayEquals(bytes, files.last().readBytes())
++                Assert.assertNull(realListener.currentContent)
++            }
++            Assert.assertNotEquals(files.first(), files.last())
++            Assert.assertFalse(files.first().exists())
++            Assert.assertEquals(1, files.last().parentFile!!.listFiles()!!.size)
++        }
++    }
++
++    @Test
++    fun malformedTransferIsClosedAndDoesNotReplaceText() {
++        preferences.edit().putBoolean(RECEIVE_IMAGES_KEY, true).apply()
++        clipboardPlugin.onCreate()
++        clipboardListener.setText("keep")
++        val closed = CountDownLatch(1)
++        val input = object : ByteArrayInputStream(ByteArray(100)) {
++            override fun close() = closed.countDown()
++        }
++        Assert.assertTrue(clipboardPlugin.onPacketReceived(imagePacket(input)))
++        Assert.assertTrue(closed.await(5, TimeUnit.SECONDS))
++        Assert.assertEquals("keep", clipboardListener.currentContent)
++    }
++
++    private fun startBlockedImage(): CountDownLatch {
++        every { ClipboardListener.instance(context) } returns realListener
++        preferences.edit().putBoolean(RECEIVE_IMAGES_KEY, true).apply()
++        clipboardPlugin.onCreate()
++        assertImageStatus(true)
++        val started = CountDownLatch(1)
++        val closed = CountDownLatch(1)
++        val input = object : InputStream() {
++            override fun read(): Int {
++                started.countDown()
++                closed.await(5, TimeUnit.SECONDS)
++                return -1
++            }
++
++            override fun close() = closed.countDown()
++        }
++        Assert.assertTrue(clipboardPlugin.onPacketReceived(imagePacket(input)))
++        Assert.assertTrue(started.await(5, TimeUnit.SECONDS))
++        return closed
++    }
++
++    @Test
++    fun liveTextSupersedesABlockedImageButReconnectDoesNot() {
++        val closed = startBlockedImage()
++        val snapshot = NetworkPacket("kdeconnect.clipboard.connect").apply {
++            this["content"] = "old"
++            this["timestamp"] = Long.MAX_VALUE
++        }
++        Assert.assertFalse(clipboardPlugin.onPacketReceived(snapshot))
++        val update = NetworkPacket("kdeconnect.clipboard").apply { this["content"] = "new" }
++        Assert.assertTrue(clipboardPlugin.onPacketReceived(update))
++        Assert.assertTrue(closed.await(5, TimeUnit.SECONDS))
++        Assert.assertEquals("new", realListener.currentContent)
++    }
++
++    @Test
++    fun copyingIdenticalTextCancelsImageWithoutEchoingText() {
++        realListener.setText("same")
++        val closed = startBlockedImage()
++        val manager = checkNotNull(context.getSystemService(ClipboardManager::class.java))
++        manager.setPrimaryClip(ClipData.newPlainText("new copy", "same"))
++        realListener.onClipboardChanged()
++        Assert.assertFalse(realListener.images.hasPending)
++        Assert.assertTrue(closed.await(5, TimeUnit.SECONDS))
++        Assert.assertNull(packet)
++        Assert.assertEquals("same", realListener.currentContent)
++    }
++
++    @Test
++    fun disablingImagesCancelsOnlyTheReceivingDevice() {
++        val closed = startBlockedImage()
++        realListener.images.cancel(ClipboardPlugin())
++        Assert.assertTrue(realListener.images.hasPending)
++        preferences.edit().putBoolean(RECEIVE_IMAGES_KEY, false).apply()
++        clipboardPlugin.onSharedPreferenceChanged(preferences, RECEIVE_IMAGES_KEY)
++        assertImageStatus(false)
++        Assert.assertTrue(closed.await(5, TimeUnit.SECONDS))
++        Assert.assertFalse(realListener.images.hasPending)
++    }
++
++    @Test
++    fun invalidImageEnvelopeCannotDisplaceAnActiveTransfer() {
++        val closed = startBlockedImage()
++        try {
++            val tooShort = imagePacket(ByteArrayInputStream(ByteArray(56)), 56)
++            val mixed = imagePacket(ByteArrayInputStream(ByteArray(100))).apply { this["request"] = true }
++            Assert.assertFalse(clipboardPlugin.onPacketReceived(tooShort))
++            Assert.assertFalse(clipboardPlugin.onPacketReceived(mixed))
++            Assert.assertTrue(realListener.images.hasPending)
++        } finally {
++            clipboardPlugin.onDestroy()
++            Assert.assertTrue(closed.await(5, TimeUnit.SECONDS))
++        }
++    }
++
++    @Test
++    fun malformedTextCannotClearTheClipboardOrCancelAnImage() {
++        realListener.setText("keep")
++        val closed = startBlockedImage()
++        try {
++            Assert.assertFalse(clipboardPlugin.onPacketReceived(NetworkPacket("kdeconnect.clipboard")))
++            Assert.assertEquals("keep", realListener.currentContent)
++            Assert.assertTrue(realListener.images.hasPending)
++        } finally {
++            clipboardPlugin.onDestroy()
++            Assert.assertTrue(closed.await(5, TimeUnit.SECONDS))
++        }
++    }
++
++    @Test
++    fun imageDoesNotEchoItsUriOrReconnectWithPreviousText() {
++        val uri = Uri.parse("content://test/clipboard_images/image.png")
++        val image = ClipData("image", arrayOf("image/png"), ClipData.Item(uri))
++        Assert.assertNull(image.textForSync())
++        Assert.assertNull(ClipData.newRawUri(null, uri).textForSync())
++        Assert.assertNull(ClipData("image", arrayOf("image/png"), ClipData.Item("fallback")).textForSync())
++        Assert.assertEquals("text", ClipData.newPlainText(null, "text").textForSync())
++        clipboardListener.setText("previous")
++        clipboardListener.setImage(image)
++        Assert.assertNull(clipboardListener.currentContent)
++        Assert.assertTrue(clipboardListener.updateTimestamp > 0)
++        clipboardPlugin.onCreate()
++        verify(exactly = 0) { device.sendPacket(any()) }
++    }
+ }
+diff --git a/src/test/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPngTest.kt b/src/test/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPngTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7768f4f6d2f227f839c1d95085a4aba5830c1d3
+--- /dev/null
++++ b/src/test/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPngTest.kt
+@@ -0,0 +1,151 @@
++/*
++ * SPDX-FileCopyrightText: 2026 KDE Connect contributors
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++package org.kde.kdeconnect.plugins.clipboard
++
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++import java.io.ByteArrayOutputStream
++import java.io.DataOutputStream
++import java.io.IOException
++import java.io.InputStream
++import java.util.Base64
++import java.util.zip.CRC32
++import java.util.zip.DeflaterOutputStream
++
++class ClipboardPngTest {
++    // Qt 6 QImage::save of a synthetic 32x16 RGBA rectangle with pHYs.
++    private val sample = Base64.getDecoder().decode(
++        "iVBORw0KGgoAAAANSUhEUgAAACAAAAAQCAYAAAB3AH1ZAAAACXBIWXMAAA9hAAAPYQGoP6dpAAAAKElEQVRIiWM02DmhgWEA" +
++            "AdNAWj7qgFEHjDpg1AGjDhh1wKgDGBgYGABsPgIZWQXOPgAAAABJRU5ErkJggg=="
++    )
++
++    private fun read(bytes: ByteArray) = ClipboardPng.read(bytes.inputStream(), bytes.size.toLong())
++
++    @Test
++    fun acceptsQtPngUnchanged() = assertArrayEquals(sample, read(sample))
++
++    @Test
++    fun rejectsCorruptionAtEveryByte() {
++        for (i in sample.indices) {
++            val damaged = sample.copyOf()
++            damaged[i] = (damaged[i].toInt() xor 1).toByte()
++            assertNull("Corruption at byte $i", read(damaged))
++        }
++    }
++
++    @Test
++    fun rejectsTruncationAndTrailingData() {
++        for (size in sample.indices) {
++            val bytes = sample.copyOf(size)
++            assertNull(read(bytes))
++            assertNull(ClipboardPng.read(bytes.inputStream(), sample.size.toLong()))
++        }
++        assertNull(read(sample + 0))
++        assertNull(read(sample + sample))
++    }
++
++    @Test
++    fun rejectsInvalidSizesWithoutReading() {
++        val stream = object : InputStream() {
++            override fun read(): Int = error("Must reject size before reading")
++        }
++        for (size in listOf(-1L, 0L, 56L, ClipboardPng.MAX_BYTES + 1L, Long.MAX_VALUE)) {
++            assertNull(ClipboardPng.read(stream, size))
++        }
++    }
++
++    @Test
++    fun leavesFailedTransportForPayloadOwnerToClose() {
++        val stream = object : InputStream() {
++            override fun read(): Int = throw IOException("Broken pipe")
++            override fun close() = error("Caller must close payload")
++        }
++        assertNull(ClipboardPng.read(stream, 100L))
++    }
++
++    @Test
++    fun acceptsSplitDataAndBoundaryDimensions() {
++        val png = testPng(4096, 2048)
++        assertArrayEquals(png, read(png))
++    }
++
++    @Test
++    fun rejectsTooManyPixelsAndInvalidDimensions() {
++        for ((w, h) in listOf(0 to 1, 1 to 0, 4097 to 1, 1 to 4097, 4096 to 2049, Int.MAX_VALUE to 1)) {
++            assertNull(read(testPng(w, h, 5)))
++        }
++    }
++
++    @Test
++    fun rejectsBrokenRowsEvenWithValidChecksums() {
++        assertNull(read(testPng(1, 1, 4)))
++        assertNull(read(testPng(1, 1, 6)))
++        assertNull(read(testPng(1, 1, 5, filter = 5)))
++        assertNull(read(testPng(1, 1, 5, filter = -1)))
++        assertNull(read(testPng(1, 1, 1024 * 1024)))
++    }
++
++    @Test
++    fun checksIndexedColorPaletteAndUnsupportedFormats() {
++        val palette = ByteArray(6)
++        val indexed = testPng(1, 1, 2, depth = 1, color = 3, palette = palette)
++        assertArrayEquals(indexed, read(indexed))
++        assertNull(read(testPng(1, 1, 2, depth = 1, color = 3)))
++        assertNull(read(testPng(1, 1, 2, depth = 1, color = 3, palette = ByteArray(9))))
++        assertNull(read(testPng(1, 1, 2, color = 0, palette = palette)))
++        assertNull(read(testPng(1, 1, interlaced = true)))
++        assertNull(read(testPng(1, 1, animated = true)))
++    }
++
++    // Feed a complete, checksummed zlib stream in two IDAT chunks, with no full-size bitmap.
++    private fun testPng(
++        width: Int,
++        height: Int,
++        rawSize: Int = (4 * width + 1) * height,
++        filter: Int = 0,
++        depth: Int = 8,
++        color: Int = 6,
++        palette: ByteArray? = null,
++        interlaced: Boolean = false,
++        animated: Boolean = false,
++    ): ByteArray {
++        val result = ByteArrayOutputStream()
++        val output = DataOutputStream(result)
++        fun chunk(name: String, bytes: ByteArray) {
++            val data = name.toByteArray() + bytes
++            output.writeInt(bytes.size)
++            output.write(data)
++            output.writeInt(CRC32().apply { update(data) }.value.toInt())
++        }
++        output.write(sample, 0, 8)
++        val header = ByteArrayOutputStream()
++        DataOutputStream(header).use {
++            it.writeInt(width)
++            it.writeInt(height)
++            it.write(byteArrayOf(depth.toByte(), color.toByte(), 0, 0, if (interlaced) 1 else 0))
++        }
++        chunk("IHDR", header.toByteArray())
++        if (palette != null) chunk("PLTE", palette)
++        if (animated) chunk("acTL", byteArrayOf(0, 0, 0, 1, 0, 0, 0, 0))
++        val compressed = ByteArrayOutputStream()
++        DeflaterOutputStream(compressed).use {
++            it.write(filter)
++            val zeros = ByteArray(8192)
++            var left = rawSize - 1
++            while (left > 0) {
++                val amount = minOf(left, zeros.size)
++                it.write(zeros, 0, amount)
++                left -= amount
++            }
++        }
++        val data = compressed.toByteArray()
++        chunk("IDAT", data.copyOf(1))
++        chunk("IDAT", data.copyOfRange(1, data.size))
++        chunk("IEND", byteArrayOf())
++        return result.toByteArray()
++    }
++}
