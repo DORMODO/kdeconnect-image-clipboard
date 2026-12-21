@@ -1,0 +1,514 @@
+diff --git a/plugins/clipboard/CMakeLists.txt b/plugins/clipboard/CMakeLists.txt
+index 148d74fcc431ef5cb9cb70c09375cc49a5473085..3a90ba406c17546f53b7f4d0869ed3bd322aacd0 100644
+--- a/plugins/clipboard/CMakeLists.txt
++++ b/plugins/clipboard/CMakeLists.txt
+@@ -1,6 +1,9 @@
++find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Concurrent)
++
+ kdeconnect_add_plugin(kdeconnect_clipboard SOURCES clipboardplugin.cpp clipboardlistener.cpp)
+ 
+ target_link_libraries(kdeconnect_clipboard kdeconnectcore
++    Qt::Concurrent
+     Qt::DBus
+     KF6::GuiAddons
+     ${kdeconnect_clipboard_WL_LINK_LIBS}
+diff --git a/plugins/clipboard/clipboardimage.h b/plugins/clipboard/clipboardimage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf11e8d75f043641045e951d1075650449d273c5
+--- /dev/null
++++ b/plugins/clipboard/clipboardimage.h
+@@ -0,0 +1,23 @@
++/*
++ * SPDX-FileCopyrightText: 2026 KDE Connect contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#pragma once
++
++#include <cstdint>
++
++namespace ClipboardImage
++{
++constexpr bool validDimensions(int width, int height)
++{
++    return width > 0 && height > 0 && width <= 4096 && height <= 4096 && width * height <= 8 * 1024 * 1024;
++}
++
++constexpr bool validSize(std::int64_t bytes, int configuredMiB)
++{
++    constexpr std::int64_t MiB = 1024 * 1024;
++    return bytes > 0 && bytes <= 8 * MiB && bytes <= configuredMiB * MiB;
++}
++}
+diff --git a/plugins/clipboard/clipboardlistener.cpp b/plugins/clipboard/clipboardlistener.cpp
+index d2fc1fc80d60125ed976e6690c6db1b4bd0abdba..c389a57878e0d4486c4ea6e942916c902b9cf208 100644
+--- a/plugins/clipboard/clipboardlistener.cpp
++++ b/plugins/clipboard/clipboardlistener.cpp
+@@ -99,12 +99,15 @@ void ClipboardListener::updateClipboard(QClipboard::Mode mode)
+     } else if (currentMime && currentMime->hasImage()) {
+         const QImage imageData = qvariant_cast<QImage>(currentMime->imageData());
+ 
+-        if (imageData == m_currentContent) {
++        if (contentType != ClipboardContentTypePassword) {
++            contentType = ClipboardContentTypeFile;
++        }
++        if (imageData == m_currentContent && contentType == m_currentContentType) {
+             return;
+         }
+ 
+-        refreshContent(imageData, ClipboardListener::ClipboardContentTypeFile);
+-        Q_EMIT clipboardChanged(imageData, ClipboardListener::ClipboardContentTypeFile);
++        refreshContent(imageData, contentType);
++        Q_EMIT clipboardChanged(imageData, contentType);
+     } else {
+         const QString content = clipboard->text(QClipboard::Clipboard);
+         if ((content.isEmpty() || content == m_currentContent) && contentType == m_currentContentType) {
+diff --git a/plugins/clipboard/clipboardplugin.cpp b/plugins/clipboard/clipboardplugin.cpp
+index e725c44df6b0db220d25f3c7e62e0caf77272e01..c3d46442e2fdfed46c46c86b230ead72b0be3659 100644
+--- a/plugins/clipboard/clipboardplugin.cpp
++++ b/plugins/clipboard/clipboardplugin.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "clipboardplugin.h"
+ 
++#include "clipboardimage.h"
+ #include "clipboardlistener.h"
+ #include "core/daemon.h"
+ #include "core/filetransferjob.h"
+@@ -21,6 +22,7 @@
+ #include <QTemporaryDir>
+ #include <QUrl>
+ #include <QVariant>
++#include <QtConcurrentRun>
+ #include <qloggingcategory.h>
+ #include <qstringliteral.h>
+ #include <qtypes.h>
+@@ -39,7 +41,14 @@ ClipboardPlugin::ClipboardPlugin(QObject *parent, const QVariantList &args)
+ 
+ void ClipboardPlugin::connected()
+ {
++    // Capabilities are global. Consent belongs to this device and connection.
++    peerAcceptsImages = false;
++    pendingImage = {};
+     sendConnectPacket();
++    if (device()->incomingCapabilities().contains(PACKET_TYPE_CLIPBOARD_IMAGE)) {
++        NetworkPacket request(PACKET_TYPE_CLIPBOARD_IMAGE, {{QStringLiteral("request"), true}});
++        sendPacket(request);
++    }
+ }
+ 
+ QString ClipboardPlugin::dbusPath() const
+@@ -49,6 +58,7 @@ QString ClipboardPlugin::dbusPath() const
+ 
+ void ClipboardPlugin::clipboardChanged(const QVariant &content, ClipboardListener::ClipboardContentType contentType)
+ {
++    pendingImage = {};
+     if (!autoShare) {
+         return;
+     }
+@@ -59,13 +69,17 @@ void ClipboardPlugin::clipboardChanged(const QVariant &content, ClipboardListene
+         }
+     }
+ 
+-    sendClipboard(content);
++    sendClipboard(content, true);
+ }
+ 
+ void ClipboardPlugin::configChanged()
+ {
+     autoShare = config()->getBool(QStringLiteral("autoShare"), config()->getBool(QStringLiteral("sendUnknown"), true));
+     sharePasswords = config()->getBool(QStringLiteral("sendPassword"), true);
++    shareImages = config()->getBool(QStringLiteral("sendImages"), false);
++    if (!autoShare || !shareImages) {
++        pendingImage = {};
++    }
+     Q_EMIT autoShareDisabledChanged(isAutoShareDisabled());
+ }
+ 
+@@ -81,10 +95,74 @@ void ClipboardPlugin::sendClipboard()
+     sendClipboard(content);
+ }
+ 
+-void ClipboardPlugin::sendClipboard(const QVariant &content)
++bool ClipboardPlugin::canSendImage() const
++{
++    return autoShare && shareImages && peerAcceptsImages && device()->isPaired() && device()->isReachable()
++        && device()->incomingCapabilities().contains(PACKET_TYPE_CLIPBOARD_IMAGE);
++}
++
++void ClipboardPlugin::encodeImage()
++{
++    // Keep one encoder and at most one replacement. Compression of a large
++    // screenshot must not stall the daemon or overtake a newer clipboard.
++    encodingImage = true;
++    auto encode = [image = pendingImage]() {
++        // Encode just the pixels, without embedded text such as a source path.
++        QImage pixels(image.constBits(), image.width(), image.height(), image.bytesPerLine(), image.format());
++        if (image.colorCount()) {
++            pixels.setColorTable(image.colorTable());
++        }
++        QBuffer buffer;
++        if (!buffer.open(QIODevice::WriteOnly) || !pixels.save(&buffer, CLIPBOARD_IMAGE_FORMAT)) {
++            return QByteArray();
++        }
++        return buffer.data();
++    };
++
++    QtConcurrent::run(encode).then(this, [this, key = pendingImage.cacheKey()](const QByteArray &bytes) {
++        encodingImage = false;
++        const auto current = ClipboardListener::instance()->currentContent();
++        if (pendingImage.isNull() || !canSendImage() || current.value<QImage>().cacheKey() != pendingImage.cacheKey()) {
++            pendingImage = {};
++            return;
++        }
++        if (key != pendingImage.cacheKey()) {
++            encodeImage();
++            return;
++        }
++        pendingImage = {};
++        if (!ClipboardImage::validSize(bytes.size(), config()->getInt(QStringLiteral("maxClipboardFileSizeMB"), 50))) {
++            return;
++        }
++
++        auto buffer = QSharedPointer<QBuffer>::create();
++        buffer->setData(bytes);
++        NetworkPacket np(PACKET_TYPE_CLIPBOARD_IMAGE, {{QStringLiteral("mimeType"), QStringLiteral("image/png")}});
++        np.setPayload(buffer, bytes.size());
++        sendPacket(np);
++    });
++}
++
++void ClipboardPlugin::sendClipboard(const QVariant &content, bool newCopy)
+ {
+     const bool isFile = content.typeId() == QMetaType::QUrl || content.typeId() == QMetaType::QImage;
+     const QSet<QString> remoteCapabilities = device()->incomingCapabilities();
++    if (content.typeId() == QMetaType::QImage && remoteCapabilities.contains(PACKET_TYPE_CLIPBOARD_IMAGE)) {
++        // Never replay a cached image or fall back to .file when image sync is off.
++        if (!newCopy || !canSendImage() || ClipboardListener::instance()->currentContentType() == ClipboardListener::ClipboardContentTypePassword) {
++            return;
++        }
++        const QImage image = content.value<QImage>();
++        if (!ClipboardImage::validDimensions(image.width(), image.height())) {
++            return;
++        }
++        pendingImage = image;
++        if (!encodingImage) {
++            encodeImage();
++        }
++        return;
++    }
++
+     if (isFile && !remoteCapabilities.contains(PACKET_TYPE_CLIPBOARD_FILE)) {
+         qCDebug(KDECONNECT_PLUGIN_CLIPBOARD) << "Remote device doesn't support clipboard files, not syncing";
+         return;
+@@ -148,7 +226,8 @@ void ClipboardPlugin::sendClipboard(const QVariant &content)
+ 
+ void ClipboardPlugin::sendConnectPacket()
+ {
+-    if (!autoShare || (!sharePasswords && ClipboardListener::instance()->currentContentType() == ClipboardListener::ClipboardContentTypePassword)) {
++    if (!autoShare || ClipboardListener::instance()->currentContent().typeId() != QMetaType::QString
++        || (!sharePasswords && ClipboardListener::instance()->currentContentType() == ClipboardListener::ClipboardContentTypePassword)) {
+         // avoid sharing clipboard if the content is no need to share
+         return;
+     }
+@@ -161,6 +240,20 @@ void ClipboardPlugin::sendConnectPacket()
+ 
+ void ClipboardPlugin::receivePacket(const NetworkPacket &np)
+ {
++    if (np.type() == PACKET_TYPE_CLIPBOARD_IMAGE) {
++        // This side only receives state, never binary data.
++        if (np.payload()) {
++            np.payload()->close();
++        }
++        const QVariant enabled = np.body().value(QStringLiteral("enabled"));
++        peerAcceptsImages = !np.hasPayload() && !np.payload() && !np.hasPayloadTransferInfo() && np.body().size() == 1
++            && enabled.typeId() == QMetaType::Bool && enabled.toBool();
++        if (!peerAcceptsImages) {
++            pendingImage = {};
++        }
++        return;
++    }
++
+     if (np.type() == PACKET_TYPE_CLIPBOARD_FILE) {
+         if (np.hasPayload() && np.has(QStringLiteral("filename"))) {
+             QTemporaryDir tmpDir;
+diff --git a/plugins/clipboard/clipboardplugin.h b/plugins/clipboard/clipboardplugin.h
+index ef43a393d09e362ca67eaa26ea5be575876d73e9..946df2c4b0d56512e318c1d7c90bf6593b75e71b 100644
+--- a/plugins/clipboard/clipboardplugin.h
++++ b/plugins/clipboard/clipboardplugin.h
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <QClipboard>
++#include <QImage>
+ #include <QObject>
+ #include <core/kdeconnectplugin.h>
+ 
+@@ -33,6 +34,13 @@
+  */
+ #define PACKET_TYPE_CLIPBOARD_FILE QStringLiteral("kdeconnect.clipboard.file")
+ 
++/**
++ * Sender requests current consent with {"request":true}. A receiver answers
++ * with {"enabled":true|false} and reports changes for this connection.
++ * Only {"mimeType":"image/png"} has a payload, a single PNG without a filename.
++ */
++#define PACKET_TYPE_CLIPBOARD_IMAGE QStringLiteral("kdeconnect.clipboard.image")
++
+ /**
+  * Packet containing clipboard contents and a timestamp that the contents were last updated, sent
+  * on first connection
+@@ -63,7 +71,7 @@ public:
+     explicit ClipboardPlugin(QObject *parent, const QVariantList &args);
+ 
+     Q_SCRIPTABLE void sendClipboard();
+-    void sendClipboard(const QVariant &content);
++    void sendClipboard(const QVariant &content, bool newCopy = false);
+     QString dbusPath() const override;
+ 
+     void receivePacket(const NetworkPacket &np) override;
+@@ -79,6 +87,13 @@ private Q_SLOTS:
+     void configChanged();
+ 
+ private:
++    bool canSendImage() const;
++    void encodeImage();
++
++    bool peerAcceptsImages = false;
++    bool shareImages = false;
++    bool encodingImage = false;
++    QImage pendingImage;
+     bool autoShare;
+     bool sharePasswords;
+ };
+diff --git a/plugins/clipboard/kdeconnect_clipboard.json b/plugins/clipboard/kdeconnect_clipboard.json
+index b3035dd25c11d74a45fc46fd5d354d164d84f0be..cb4583a1eb6597239ee941bceac534397f0f534e 100644
+--- a/plugins/clipboard/kdeconnect_clipboard.json
++++ b/plugins/clipboard/kdeconnect_clipboard.json
+@@ -153,11 +153,13 @@
+     "X-KdeConnect-OutgoingPacketType": [
+         "kdeconnect.clipboard",
+         "kdeconnect.clipboard.connect",
+-        "kdeconnect.clipboard.file"
++        "kdeconnect.clipboard.file",
++        "kdeconnect.clipboard.image"
+     ],
+     "X-KdeConnect-SupportedPacketType": [
+         "kdeconnect.clipboard",
+         "kdeconnect.clipboard.connect",
+-        "kdeconnect.clipboard.file"
++        "kdeconnect.clipboard.file",
++        "kdeconnect.clipboard.image"
+     ]
+ }
+diff --git a/plugins/clipboard/kdeconnect_clipboard_config.qml b/plugins/clipboard/kdeconnect_clipboard_config.qml
+index 5f502bffb34f642ffb6f4f93b42b33cf31879a44..3ceac43e4458d0ac7fb28d6eec4d5cf93c9bc420 100644
+--- a/plugins/clipboard/kdeconnect_clipboard_config.qml
++++ b/plugins/clipboard/kdeconnect_clipboard_config.qml
+@@ -19,6 +19,7 @@ Kirigami.ScrollablePage {
+     Component.onCompleted: {
+         autoShare.checked = config.getBool("autoShare", config.getBool("sendUnknown", true))
+         password.checked = config.getBool("sendPassword", true)
++        images.checked = config.getBool("sendImages", false)
+         maxClipboardFileSizeMB.value = config.getInt(max_clipboard_file_size, 50)
+     }
+ 
+@@ -43,6 +44,13 @@ Kirigami.ScrollablePage {
+             onClicked: config.set("sendPassword", checked)
+         }
+ 
++        QQC2.CheckBox {
++            id: images
++            enabled: autoShare.checked
++            text: i18nd("kdeconnect-plugins", "Send newly copied images to devices supporting image paste (up to 8 MiB)")
++            onClicked: config.set("sendImages", checked)
++        }
++
+         RowLayout {          
+             QQC2.SpinBox {
+                 id: maxClipboardFileSizeMB
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 58eafafef6b7930a9440f461826892756e186412..a2b20a84633a53c2036e6475739099a11d0defd8 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -17,6 +17,9 @@ set(kdeconnect_libraries
+     Qt::Test
+ )
+ 
++ecm_add_test(clipboardimagetest.cpp LINK_LIBRARIES ${kdeconnect_libraries})
++target_sources(clipboardimagetest PRIVATE testdevice.cpp)
++add_dependencies(clipboardimagetest kdeconnect_clipboard)
+ ecm_add_test(notificationstest.cpp LINK_LIBRARIES ${kdeconnect_libraries})
+ ecm_add_test(pluginloadtest.cpp LINK_LIBRARIES ${kdeconnect_libraries})
+ ecm_add_test(sendfiletest.cpp LINK_LIBRARIES ${kdeconnect_libraries})
+@@ -32,4 +35,4 @@ if (WIN32 OR APPLE)
+ endif()
+ 
+ # Do not touch the clipboard of the running session (and avoid a KSystemClipboard deadlock on exit under Wayland)
+-set_tests_properties(notificationstest pluginloadtest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
++set_tests_properties(clipboardimagetest notificationstest pluginloadtest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+diff --git a/tests/clipboardimagetest.cpp b/tests/clipboardimagetest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc16517759e1ef2e8466ececd58e5e49698828fa
+--- /dev/null
++++ b/tests/clipboardimagetest.cpp
+@@ -0,0 +1,158 @@
++/*
++ * SPDX-FileCopyrightText: 2026 KDE Connect contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include "core/pluginloader.h"
++#include "plugins/clipboard/clipboardimage.h"
++#include "plugins/clipboard/clipboardplugin.h"
++#include "testdevice.h"
++
++#include <QGuiApplication>
++#include <QMimeData>
++#include <QSemaphore>
++#include <QStandardPaths>
++#include <QTest>
++#include <QThreadPool>
++
++class ClipboardImageTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void testLimits()
++    {
++        QVERIFY(ClipboardImage::validDimensions(4096, 2048));
++        QVERIFY(!ClipboardImage::validDimensions(4097, 1));
++        QVERIFY(!ClipboardImage::validDimensions(4096, 2049));
++        QVERIFY(!ClipboardImage::validDimensions(0, 200));
++        QVERIFY(ClipboardImage::validSize(8 * 1024 * 1024, 50));
++        QVERIFY(!ClipboardImage::validSize(8 * 1024 * 1024 + 1, 50));
++        QVERIFY(!ClipboardImage::validSize(1, 0));
++        QVERIFY(!ClipboardImage::validSize(0, 50));
++    }
++
++    void testImageTransfer()
++    {
++        if (QGuiApplication::platformName() != QLatin1String("offscreen")) {
++            QSKIP("Set QT_QPA_PLATFORM=offscreen to protect the session clipboard");
++        }
++        QStandardPaths::setTestModeEnabled(true);
++        TestDevice device(this, QStringLiteral("clipboard_image_test"));
++        DeviceInfo info(device.id(), QSslCertificate{}, device.name(), device.type(), device.protocolVersion());
++        info.incomingCapabilities = {PACKET_TYPE_CLIPBOARD, PACKET_TYPE_CLIPBOARD_FILE, PACKET_TYPE_CLIPBOARD_IMAGE};
++        info.outgoingCapabilities = {PACKET_TYPE_CLIPBOARD, PACKET_TYPE_CLIPBOARD_IMAGE};
++        device.updateDeviceInfo(info);
++
++        auto *clipboard = QGuiApplication::clipboard();
++        QImage image(12, 9, QImage::Format_ARGB32);
++        image.fill(Qt::red);
++        clipboard->setImage(image);
++        auto *plugin = PluginLoader::instance()->instantiatePluginForDevice(QStringLiteral("kdeconnect_clipboard"), &device);
++        QVERIFY(plugin);
++        auto setImages = [plugin](bool enabled) {
++            plugin->config()->set(QStringLiteral("sendImages"), enabled);
++            QVERIFY(QMetaObject::invokeMethod(plugin, "configChanged"));
++        };
++        auto waitForEncoder = [] {
++            QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
++            QCoreApplication::processEvents();
++        };
++        plugin->config()->set(QStringLiteral("autoShare"), true);
++        plugin->config()->set(QStringLiteral("maxClipboardFileSizeMB"), 8);
++        setImages(false);
++        plugin->connected();
++        QCOMPARE(device.getSentPackets(), 1);
++        QCOMPARE(device.getLastPacket()->type(), PACKET_TYPE_CLIPBOARD_IMAGE);
++        QVERIFY(device.getLastPacket()->get<bool>(QStringLiteral("request")));
++        QVERIFY(!device.getLastPacket()->hasPayload());
++
++        // Local opt-out and malformed status must both prevent .file fallback.
++        const NetworkPacket allow(PACKET_TYPE_CLIPBOARD_IMAGE, {{QStringLiteral("enabled"), true}});
++        plugin->receivePacket(allow);
++        image.fill(Qt::blue);
++        clipboard->setImage(image);
++        waitForEncoder();
++        QCOMPARE(device.getSentPackets(), 1);
++        setImages(true);
++        plugin->receivePacket(NetworkPacket(PACKET_TYPE_CLIPBOARD_IMAGE, {{QStringLiteral("enabled"), QStringLiteral("true")}}));
++        image.fill(Qt::green);
++        clipboard->setImage(image);
++        waitForEncoder();
++        QCOMPARE(device.getSentPackets(), 1);
++
++        plugin->receivePacket(allow);
++        QVERIFY(QMetaObject::invokeMethod(plugin, "sendClipboard"));
++        QCOMPARE(device.getSentPackets(), 1); // A cached image is never replayed.
++        image.fill(Qt::cyan);
++        image.setText(QStringLiteral("Title"), QStringLiteral("private path"));
++        clipboard->setImage(image);
++        QTRY_COMPARE(device.getSentPackets(), 2);
++        auto *packet = device.getLastPacket();
++        QCOMPARE(packet->type(), PACKET_TYPE_CLIPBOARD_IMAGE);
++        QCOMPARE(packet->body().size(), 1);
++        QCOMPARE(packet->get<QString>(QStringLiteral("mimeType")), QStringLiteral("image/png"));
++        QVERIFY(packet->payload());
++        QVERIFY(packet->payload()->open(QIODevice::ReadOnly));
++        const QByteArray png = packet->payload()->readAll();
++        QCOMPARE(packet->payloadSize(), png.size());
++        const QImage received = QImage::fromData(png, "PNG");
++        QCOMPARE(received.size(), image.size());
++        QVERIFY(received.textKeys().isEmpty());
++        QCOMPARE(received.pixel(0, 0), image.pixel(0, 0));
++
++        auto *secret = new QMimeData;
++        image.fill(Qt::black);
++        secret->setImageData(image);
++        secret->setData(QStringLiteral("x-kde-passwordManagerHint"), QByteArrayLiteral("secret"));
++        clipboard->setMimeData(secret);
++        waitForEncoder();
++        QCOMPARE(device.getSentPackets(), 2);
++
++        plugin->receivePacket(NetworkPacket(PACKET_TYPE_CLIPBOARD_IMAGE, {{QStringLiteral("enabled"), false}}));
++        image.fill(Qt::yellow);
++        clipboard->setImage(image);
++        waitForEncoder();
++        QCOMPARE(device.getSentPackets(), 2);
++
++        // Keep the encoder queued until the newer text is already on the wire.
++        plugin->receivePacket(allow);
++        auto *pool = QThreadPool::globalInstance();
++        const int maxThreads = pool->maxThreadCount();
++        pool->setMaxThreadCount(1);
++        QSemaphore gate;
++        pool->start([&gate] { gate.acquire(); });
++        image.fill(Qt::magenta);
++        clipboard->setImage(image);
++        clipboard->setText(QStringLiteral("newer"));
++        gate.release();
++        waitForEncoder();
++        pool->setMaxThreadCount(maxThreads);
++        QCOMPARE(device.getSentPackets(), 3);
++        QCOMPARE(device.getLastPacket()->type(), PACKET_TYPE_CLIPBOARD);
++
++        plugin->receivePacket(NetworkPacket(PACKET_TYPE_CLIPBOARD_IMAGE, {{QStringLiteral("enabled"), false}}));
++        image.fill(Qt::yellow);
++        clipboard->setImage(image);
++        plugin->receivePacket(allow);
++        const auto beforeReconnect = device.getSentPackets();
++        plugin->connected(); // Prior consent must not survive a reconnect.
++        image.fill(Qt::blue);
++        clipboard->setImage(image);
++        waitForEncoder();
++        QCOMPARE(device.getSentPackets(), beforeReconnect + 1);
++        QVERIFY(device.getLastPacket()->get<bool>(QStringLiteral("request")));
++        clipboard->setText(QStringLiteral("text still works"));
++        QCOMPARE(device.getLastPacket()->type(), PACKET_TYPE_CLIPBOARD);
++
++        info.incomingCapabilities.remove(PACKET_TYPE_CLIPBOARD_IMAGE);
++        device.updateDeviceInfo(info);
++        clipboard->setImage(image);
++        QCOMPARE(device.getLastPacket()->type(), PACKET_TYPE_CLIPBOARD_FILE);
++    }
++};
++
++QTEST_MAIN(ClipboardImageTest)
++
++#include "clipboardimagetest.moc"
